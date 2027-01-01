@@ -32,10 +32,9 @@
   "main": {
     "command": {
       "macos": "${plugin:dir}/.winc-bin/winc-unreal-as",
-      "linux": "${plugin:dir}/.winc-bin/winc-unreal-as",
       "windows": "${plugin:dir}/.winc-bin/winc-unreal-as.exe"
     },
-    "platforms": ["macos", "linux", "windows"],
+    "platforms": ["macos", "windows"],
     "documents": ["angelscript"]
   },
   "contributes": {
@@ -85,7 +84,6 @@
           "${setting:unrealPort}"
         ],
         "versionArgs": ["--version"],
-        "localBin": ["~/.winc-unreal-as/bin"],
         "rootMarkers": [
           { "files": ["Script"] },
           { "files": [".uproject"] }
@@ -97,7 +95,6 @@
         "type": "angelscript",
         "language": "angelscript",
         "commands": ["winc-unreal-as dap"],
-        "localBin": ["~/.winc-unreal-as/bin"],
         "arguments": {
           "hostname": "${setting:unrealHost}",
           "port": "${setting:unrealPort}"

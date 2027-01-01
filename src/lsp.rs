@@ -40,6 +40,8 @@ struct LspState {
     db: TypeDatabase,
     unreal_diagnostics: HashMap<String, Vec<Value>>,
     shutdown_requested: bool,
+    /// Primary workspace root (first root from `initialize`), used as the offline UE cache key.
+    workspace_root: Option<PathBuf>,
 }
 
 impl LspState {
@@ -48,6 +50,7 @@ impl LspState {
             db: TypeDatabase::new(),
             unreal_diagnostics: HashMap::new(),
             shutdown_requested: false,
+            workspace_root: None,
         }
     }
 
@@ -104,9 +107,15 @@ fn run_lsp_io<R: io::BufRead>(
         match method {
             "initialize" => {
                 if let Ok(mut st) = state.lock() {
-                    for root in extract_roots(&params) {
-                        st.db.index_workspace(&root);
+                    let roots = extract_roots(&params);
+                    st.workspace_root = roots.first().cloned();
+                    for root in &roots {
+                        st.db.index_workspace(root);
                     }
+                    // Restore the offline UE reflection cache for this workspace (or for the
+                    // default slot when the client gave no root).
+                    let cache_root = st.workspace_root.clone();
+                    st.db.load_unreal_database_cache(cache_root.as_deref());
                 }
                 let result = json!({
                     "capabilities": {
@@ -287,10 +296,22 @@ fn unreal_bridge_loop(
                             for msg in decoder.push(&buf[..n]) {
                                 match msg.msg_type() {
                                     Some(MessageType::DebugDatabase) => {
-                                        if let Some(val) = parse_debug_database_json(&msg)
-                                            && let Ok(mut st) = state.lock()
-                                        {
-                                            st.db.ingest_unreal_database(&val);
+                                        if let Some(val) = parse_debug_database_json(&msg) {
+                                            let root = match state.lock() {
+                                                Ok(mut st) => {
+                                                    st.db.ingest_unreal_database(&val);
+                                                    Ok(st.workspace_root.clone())
+                                                }
+                                                Err(_) => Err(()),
+                                            };
+                                            if let Ok(root) = root {
+                                                // Persist outside the state lock; failures never
+                                                // interrupt the live UE connection.
+                                                let _ = TypeDatabase::save_unreal_database_cache(
+                                                    root.as_deref(),
+                                                    &val,
+                                                );
+                                            }
                                         }
                                     }
                                     Some(MessageType::Diagnostics) => {
@@ -802,4 +823,303 @@ pub fn run_lsp_with_writer<R: io::BufRead, W: Write + Send + 'static>(
     port: u16,
 ) -> io::Result<()> {
     run_lsp_io(reader, SharedOut::new(writer), host, port)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Cursor;
+    use std::path::Path;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// Serialises every test in the unit-test binary that reads or writes
+    /// `WINC_UE_AS_CACHE_DIR` (via `EnvGuard` or the LSP/UE bridge threads it spawns).
+    pub static CACHE_DIR_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Every test that touches the process cache env must hold [`CACHE_DIR_LOCK`].
+    /// Panics can poison it, so never unwrap the guard.
+    fn lock_cache_env() -> std::sync::MutexGuard<'static, ()> {
+        CACHE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) struct EnvRestore {
+        pub(crate) key: &'static str,
+        pub(crate) prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvRestore {
+        pub(crate) fn set(key: &'static str, value: &std::ffi::OsStr) -> Self {
+            let prev = std::env::var_os(key);
+            // SAFETY: callers hold `CACHE_DIR_LOCK`; no other test thread reads/writes env.
+            unsafe { std::env::set_var(key, value) };
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            // SAFETY: same lock discipline as `set`.
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "winc_as_lsp_{tag}_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A port that nothing listens on: bind, grab the port, drop the listener.
+    fn closed_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    struct Out {
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for Out {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.bytes.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Run an LSP session with `frames` sent as input and return every frame written back.
+    fn run_session(input: &[Value], port: u16) -> Vec<Value> {
+        let mut raw = Vec::new();
+        for v in input {
+            write_frame(&mut raw, v).unwrap();
+        }
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = Cursor::new(raw);
+        run_lsp_io(
+            &mut reader,
+            SharedOut::new(Out {
+                bytes: Arc::clone(&out),
+            }),
+            "127.0.0.1".into(),
+            port,
+        )
+        .unwrap();
+        let data = out.lock().unwrap().clone();
+        let mut cur = Cursor::new(data);
+        let mut frames = Vec::new();
+        while let Ok(Some(v)) = read_frame(&mut cur) {
+            frames.push(v);
+        }
+        frames
+    }
+
+    fn cached_actor_json() -> Value {
+        json!({
+            "ACachedUeActor": {
+                "inherits": "AActor",
+                "methods": [{
+                    "name": "GetCachedPower",
+                    "return": "float",
+                    "args": [{"name": "Scale", "type": "float", "default": "1.0"}],
+                    "const": true,
+                    "doc": "Returns cached power"
+                }]
+            }
+        })
+    }
+
+    fn root_uri(dir: &Path) -> String {
+        format!("file://{}", dir.to_string_lossy())
+    }
+
+    #[test]
+    fn initialize_loads_offline_ue_cache_for_workspace_root() {
+        let _lock = lock_cache_env();
+        let ws = temp_dir("ws");
+        let cache_dir = temp_dir("cache");
+        let _env = EnvRestore::set("WINC_UE_AS_CACHE_DIR", cache_dir.as_os_str());
+
+        let saved =
+            TypeDatabase::save_unreal_database_cache(Some(&ws), &cached_actor_json()).unwrap();
+        let uri = format!("file://{}/CacheHero.as", ws.display());
+        let frames = run_session(
+            &[
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                       "params": {"rootUri": root_uri(&ws)}}),
+                json!({"jsonrpc": "2.0", "method": "initialized"}),
+                json!({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+                       "params": {"textDocument": {
+                           "uri": uri, "languageId": "angelscript", "version": 1,
+                           "text": "UCLASS()\nclass UCacheHero : AActor\n{\n    void Tick()\n    {\n        ACachedUeActor Cached = ACachedUeActor();\n        Cached.GetCachedPower(2.0f);\n    }\n};\n"}}}),
+                json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/completion",
+                       "params": {"textDocument": {"uri": uri}, "position": {"line": 6, "character": 15}}}),
+                json!({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover",
+                       "params": {"textDocument": {"uri": uri}, "position": {"line": 6, "character": 15}}}),
+                json!({"jsonrpc": "2.0", "method": "shutdown"}),
+                json!({"jsonrpc": "2.0", "method": "exit"}),
+            ],
+            closed_port(),
+        );
+
+        let comp = frames.iter().find(|f| f["id"] == json!(2)).unwrap();
+        let labels: Vec<&str> = comp["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["label"].as_str())
+            .collect();
+        assert!(labels.contains(&"GetCachedPower"), "labels: {labels:?}");
+
+        let hover = frames.iter().find(|f| f["id"] == json!(3)).unwrap();
+        let md = hover["result"]["contents"]["value"].as_str().unwrap();
+        assert!(
+            md.contains("float GetCachedPower(float Scale = 1.0) const"),
+            "hover: {md}"
+        );
+        assert!(saved.is_file());
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn initialize_isolates_cache_entries_per_workspace() {
+        let _lock = lock_cache_env();
+        let ws_a = temp_dir("ws_a");
+        let ws_b = temp_dir("ws_b");
+        let cache_dir = temp_dir("cache");
+        let _env = EnvRestore::set("WINC_UE_AS_CACHE_DIR", cache_dir.as_os_str());
+
+        TypeDatabase::save_unreal_database_cache(Some(&ws_a), &cached_actor_json()).unwrap();
+
+        let session = |ws: &Path| -> String {
+            let uri = format!("file://{}/CacheHero.as", ws.display());
+            let frames = run_session(
+                &[
+                    json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                           "params": {"rootUri": root_uri(ws)}}),
+                    json!({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+                           "params": {"textDocument": {
+                               "uri": uri, "languageId": "angelscript", "version": 1,
+                               "text": "void F()\n{\n    ACachedUeActor Cached = ACachedUeActor();\n    Cached.GetCachedPower(1.0f);\n}\n"}}}),
+                    json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
+                           "params": {"textDocument": {"uri": uri}, "position": {"line": 3, "character": 15}}}),
+                    json!({"jsonrpc": "2.0", "method": "exit"}),
+                ],
+                closed_port(),
+            );
+            let hover = frames.iter().find(|f| f["id"] == json!(2)).unwrap();
+            hover["result"]["contents"]["value"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned()
+        };
+
+        // Same workspace root -> cache restored.
+        assert!(session(&ws_a).contains("GetCachedPower"));
+        // Different workspace root -> no cross-workspace leakage.
+        assert!(!session(&ws_b).contains("GetCachedPower"));
+
+        let _ = std::fs::remove_dir_all(&ws_a);
+        let _ = std::fs::remove_dir_all(&ws_b);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn debug_database_frame_is_persisted_for_current_workspace_root() {
+        let _lock = lock_cache_env();
+        let ws = temp_dir("ws");
+        let cache_dir = temp_dir("cache");
+        let _env = EnvRestore::set("WINC_UE_AS_CACHE_DIR", cache_dir.as_os_str());
+
+        // A raw `DebugDatabase` frame (same binary layout the mock UE server sends).
+        let db = cached_actor_json();
+        let mut payload = Vec::new();
+        let json_bytes = db.to_string().into_bytes();
+        payload.extend_from_slice(&((json_bytes.len() + 1) as i32).to_le_bytes());
+        payload.extend_from_slice(&json_bytes);
+        payload.push(0);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.push(MessageType::DebugDatabase as u8);
+        frame.extend_from_slice(&payload);
+        let msg = FrameDecoder::default().push(&frame).pop().unwrap();
+        let val = parse_debug_database_json(&msg).unwrap();
+        assert_eq!(val, db);
+
+        // Drive the real bridge function against a one-shot mock UE server.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut req = [0u8; 64];
+            let _ = io::Read::read(&mut sock, &mut req);
+            let _ = sock.write_all(&frame);
+            // Keep serving until the bridge disconnects (then the loop returns -> exit 0).
+            let mut buf = [0u8; 64];
+            loop {
+                match io::Read::read(&mut sock, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let state = Arc::new(Mutex::new(LspState::new()));
+        state.lock().unwrap().workspace_root = Some(ws.clone());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out = SharedOut::new(Out {
+            bytes: Arc::new(Mutex::new(Vec::new())),
+        });
+        let bridge = {
+            let state = Arc::clone(&state);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || unreal_bridge_loop("127.0.0.1", port, state, out, stop))
+        };
+
+        let expected = TypeDatabase::cache_path_for_workspace(Some(&ws)).unwrap();
+        let mut persisted = false;
+        for _ in 0..100 {
+            if expected.is_file() {
+                persisted = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        bridge.join().unwrap();
+        let _ = server.join();
+        assert!(persisted, "cache not persisted: {}", expected.display());
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&expected).unwrap()).unwrap();
+        assert_eq!(on_disk, db);
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .db
+                .get_type("ACachedUeActor")
+                .is_some()
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
 }

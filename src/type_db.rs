@@ -10,7 +10,7 @@ use crate::as_parser::{
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone)]
@@ -104,6 +104,12 @@ pub struct TypeDatabase {
     pub mixins: Vec<(String, DbMethod)>, // (target_type, method)
     pub global_properties: BTreeMap<String, DbProperty>,
     pub unreal_connected: bool,
+    /// True once an offline UE reflection cache (`*.ue-db.json`) has been loaded.
+    pub unreal_cache_loaded: bool,
+    /// Number of UE reflection types restored from the offline cache.
+    pub unreal_cache_types: usize,
+    /// Path of the offline cache file used by this database (set by load/save).
+    pub unreal_cache_path: Option<PathBuf>,
 }
 
 impl TypeDatabase {
@@ -610,13 +616,35 @@ impl TypeDatabase {
                 let preceding: Vec<&str> = src.lines().take(line as usize + 1).collect();
                 for l in preceding.into_iter().rev().take(60) {
                     let trimmed = l.trim();
-                    if let Some(pos) = trimmed.find(ident) {
+                    // Match `ident` only at identifier boundaries so a receiver like `Cached`
+                    // is not found inside its own type name (`ACachedUeActor`).
+                    for (pos, _) in trimmed.match_indices(ident).filter(|(p, _)| {
+                        let before_ok = *p == 0
+                            || !trimmed.as_bytes()[p - 1].is_ascii_alphanumeric()
+                                && trimmed.as_bytes()[p - 1] != b'_';
+                        let end = p + ident.len();
+                        let after_ok = end >= trimmed.len()
+                            || !trimmed.as_bytes()[end].is_ascii_alphanumeric()
+                                && trimmed.as_bytes()[end] != b'_';
+                        before_ok && after_ok
+                    }) {
                         let before = trimmed[..pos].trim();
                         let after = &trimmed[pos + ident.len()..];
-                        let after_ok = after.is_empty()
-                            || after.starts_with(';')
-                            || after.starts_with(' ')
-                            || after.starts_with('=');
+                        // Declaration context: end of line, `;`, `=`, or a field modifier
+                        // (`in`/`out`/`const`/`&`/`<`). A trailing `.` is a member access
+                        // (the receiver itself), not the declaration site of `ident`.
+                        let after_trim = after.trim_start();
+                        let after_ok = after_trim.is_empty()
+                            || after_trim.starts_with(';')
+                            || after_trim.starts_with('=')
+                            || after_trim.starts_with('&')
+                            || after_trim.starts_with('<')
+                            || after_trim == "in"
+                            || after_trim.starts_with("in ")
+                            || after_trim == "out"
+                            || after_trim.starts_with("out ")
+                            || after_trim == "const"
+                            || after_trim.starts_with("const ");
                         if after_ok && !before.is_empty() {
                             let cand = before
                                 .split_whitespace()
@@ -862,6 +890,159 @@ impl TypeDatabase {
             self.unreal_types.len(),
         )
     }
+
+    // ---- Offline UE reflection cache (`<cache_dir>/<fnv1a16>.ue-db.json`) ----
+
+    /// Directory holding offline UE reflection caches:
+    /// `WINC_UE_AS_CACHE_DIR` when set and non-empty, otherwise `$HOME/.winc-unreal-as/cache`
+    /// (falling back to `USERPROFILE` on Windows).
+    pub fn cache_dir() -> Option<PathBuf> {
+        if let Ok(dir) = std::env::var("WINC_UE_AS_CACHE_DIR") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .map(|home| home.join(".winc-unreal-as").join("cache"))
+    }
+
+    /// Cache file for a workspace: `<cache_dir>/<fnv1a_64_16hex>.ue-db.json`,
+    /// or `<cache_dir>/default.ue-db.json` when no workspace root is given.
+    pub fn cache_path_for_workspace(workspace_root: Option<&Path>) -> Option<PathBuf> {
+        let dir = Self::cache_dir()?;
+        let file_name = match workspace_root {
+            Some(root) => format!(
+                "{}.ue-db.json",
+                fnv1a_64_hex(normalize_workspace_path(root).as_bytes())
+            ),
+            None => "default.ue-db.json".to_owned(),
+        };
+        Some(dir.join(file_name))
+    }
+
+    /// Atomically persist a raw `DebugDatabase` payload for the given workspace.
+    /// Writes `<name>.tmp.<pid>` in the same directory, then renames it over the target.
+    pub fn save_unreal_database_cache(
+        workspace_root: Option<&Path>,
+        json: &Value,
+    ) -> std::io::Result<PathBuf> {
+        let path = Self::cache_path_for_workspace(workspace_root).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no UE reflection cache directory available (HOME / WINC_UE_AS_CACHE_DIR unset)",
+            )
+        })?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("cache path has no parent directory"))?;
+        fs::create_dir_all(dir)?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| std::io::Error::other("cache path has no UTF-8 file name"))?;
+        let tmp_path = dir.join(format!("{file_name}.tmp.{}", std::process::id()));
+        // Pretty-printed JSON is still valid JSON and keeps the on-disk cache diff-friendly.
+        let serialized = serde_json::to_vec_pretty(json)
+            .map_err(|e| std::io::Error::other(format!("serialize UE cache: {e}")))?;
+        fs::write(&tmp_path, serialized)?;
+        if let Err(first_err) = fs::rename(&tmp_path, &path) {
+            // Windows cannot rename over an existing file: drop the target and retry once.
+            #[cfg(windows)]
+            {
+                let _ = first_err;
+                let _ = fs::remove_file(&path);
+                if let Err(retry_err) = fs::rename(&tmp_path, &path) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(retry_err);
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(first_err);
+            }
+        }
+        Ok(path)
+    }
+
+    /// Load the offline UE reflection cache for the workspace, merging it into
+    /// [`TypeDatabase::unreal_types`]. Missing/corrupt caches silently yield `0`.
+    pub fn load_unreal_database_cache(&mut self, workspace_root: Option<&Path>) -> usize {
+        let Some(path) = Self::cache_path_for_workspace(workspace_root) else {
+            return 0;
+        };
+        let Ok(text) = fs::read_to_string(&path) else {
+            return 0;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&text) else {
+            return 0;
+        };
+        let loaded = self.ingest_unreal_database(&val);
+        if loaded > 0 {
+            self.unreal_cache_loaded = true;
+            self.unreal_cache_types = loaded;
+            self.unreal_cache_path = Some(path);
+        }
+        loaded
+    }
+
+    /// One-line, human-readable description of the offline UE reflection cache state,
+    /// e.g. `UE cache: 1 type from /cache/<hash>.ue-db.json (offline)`.
+    pub fn describe_unreal_cache(&self) -> String {
+        let n = self.unreal_cache_types;
+        let noun = if n == 1 { "type" } else { "types" };
+        let path = self
+            .unreal_cache_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        match (self.unreal_cache_loaded, self.unreal_connected) {
+            (true, true) => format!("UE cache: {n} {noun} from {path} (refreshed by live UE)"),
+            (true, false) => format!("UE cache: {n} {noun} from {path} (offline)"),
+            (false, true) => "UE cache: live UE connection".to_owned(),
+            (false, false) => "UE cache: none loaded".to_owned(),
+        }
+    }
+}
+
+/// FNV-1a 64-bit hash rendered as lowercase hex (zero-padded to 16 chars).
+fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Stable, platform-normalised string used as the FNV-1a input for a workspace root:
+/// forward slashes, no trailing slash (except for a bare root), `file://` prefix stripped,
+/// `~` expanded when `HOME` is known.
+fn normalize_workspace_path(root: &Path) -> String {
+    let raw = root.to_string_lossy();
+    let stripped = raw.strip_prefix("file://").unwrap_or(&raw);
+    let mut s = stripped.replace('\\', "/");
+    if (s == "~" || s.starts_with("~/"))
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        let home = home.to_string_lossy().replace('\\', "/");
+        s = format!("{}{}", home.trim_end_matches('/'), &s[1..]);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(rest) = s.strip_prefix("//?/") {
+            s = rest.to_owned();
+        }
+    }
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() && s.starts_with('/') {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn build_db_type(m: &ParsedModule, ty: &ParsedType) -> DbType {
@@ -1049,5 +1230,169 @@ class UHeroCombatComp : UMyNativeComponent
             .hover_markdown("file:///Script/HeroCombat.as", 6, 15)
             .unwrap();
         assert!(hover.contains("bool ConsumeStamina(float Cost)"));
+    }
+
+    fn temp_cache_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "winc_as_type_db_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn fnv1a_64_matches_reference_vectors() {
+        assert_eq!(fnv1a_64_hex(b""), "cbf29ce484222325");
+        assert_eq!(fnv1a_64_hex(b"a"), "af63dc4c8601ec8c");
+        assert_eq!(fnv1a_64_hex(b"foobar"), "85944171f73967e8");
+    }
+
+    #[test]
+    fn cache_path_is_stable_across_equivalent_workspace_spellings() {
+        let _lock = crate::lsp::tests::CACHE_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::lsp::tests::EnvRestore {
+            key: "WINC_UE_AS_CACHE_DIR",
+            prev: std::env::var_os("WINC_UE_AS_CACHE_DIR"),
+        };
+        let dir = TypeDatabase::cache_dir().expect("cache dir must resolve in tests");
+        let dir_display = dir.display().to_string();
+        let plain = TypeDatabase::cache_path_for_workspace(Some(Path::new("/proj/Game"))).unwrap();
+        let trailing =
+            TypeDatabase::cache_path_for_workspace(Some(Path::new("/proj/Game/"))).unwrap();
+        let backslashes =
+            TypeDatabase::cache_path_for_workspace(Some(Path::new("\\proj\\Game\\"))).unwrap();
+        let file_uri =
+            TypeDatabase::cache_path_for_workspace(Some(Path::new("file:///proj/Game"))).unwrap();
+        let default_slot = TypeDatabase::cache_path_for_workspace(None).unwrap();
+
+        assert_eq!(plain, trailing);
+        assert_eq!(plain, backslashes);
+        assert_eq!(plain, file_uri);
+        assert_eq!(default_slot, dir.join("default.ue-db.json"));
+        let name = plain.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name.len(), ".ue-db.json".len() + 16, "name: {name}");
+        assert!(name.ends_with(".ue-db.json"));
+        assert_eq!(plain, dir.join(name));
+        assert!(plain.parent().unwrap().display().to_string() == dir_display);
+        assert_ne!(plain, default_slot);
+        assert_ne!(
+            TypeDatabase::cache_path_for_workspace(Some(Path::new("/proj/Other"))).unwrap(),
+            plain
+        );
+    }
+
+    #[test]
+    fn cache_roundtrip_and_corrupt_cache_is_ignored() {
+        let _lock = crate::lsp::tests::CACHE_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = temp_cache_dir("roundtrip");
+        let _restore = crate::lsp::tests::EnvRestore::set("WINC_UE_AS_CACHE_DIR", dir.as_os_str());
+        let ws = Path::new("/proj/Roundtrip");
+
+        let payload = json!({
+            "__SomeNamespace": {
+                "methods": [{"name": "CallMixin", "return": "void"}]
+            },
+            "ACachedUeActor": {
+                "inherits": "AActor",
+                "doc": "C++ actor cached on disk",
+                "properties": {
+                    "CachedHealth": ["float", "Health from cache"]
+                },
+                "methods": [
+                    {
+                        "name": "GetCachedPower",
+                        "return": "float",
+                        "args": [{"name": "Scale", "type": "float", "default": "1.0"}],
+                        "const": true,
+                        "ufunction": true,
+                        "doc": "Returns cached power"
+                    }
+                ]
+            }
+        });
+
+        // Missing cache -> silent 0, no panic.
+        let mut db = TypeDatabase::new();
+        assert_eq!(db.load_unreal_database_cache(Some(ws)), 0);
+        assert!(!db.unreal_cache_loaded);
+        assert_eq!(db.unreal_cache_types, 0);
+        assert!(db.unreal_cache_path.is_none());
+        assert!(db.describe_unreal_cache().contains("none loaded"));
+
+        // Save -> atomic write: target exists and no leftover .tmp.<pid> file remains.
+        let saved = TypeDatabase::save_unreal_database_cache(Some(ws), &payload).unwrap();
+        assert_eq!(
+            saved,
+            TypeDatabase::cache_path_for_workspace(Some(ws)).unwrap()
+        );
+        assert!(saved.is_file(), "cache file missing: {}", saved.display());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let on_disk: Value = serde_json::from_str(&fs::read_to_string(&saved).unwrap()).unwrap();
+        assert_eq!(on_disk, payload);
+
+        // Overwriting an existing cache also succeeds.
+        let saved_again = TypeDatabase::save_unreal_database_cache(Some(ws), &payload).unwrap();
+        assert_eq!(saved_again, saved);
+
+        // Load into a fresh database.
+        let mut db = TypeDatabase::new();
+        assert_eq!(db.load_unreal_database_cache(Some(ws)), 2);
+        assert!(db.unreal_cache_loaded);
+        assert_eq!(db.unreal_cache_types, 2);
+        assert_eq!(db.unreal_cache_path.as_deref(), Some(saved.as_path()));
+        let ty = db.get_type("ACachedUeActor").expect("cached type");
+        assert_eq!(ty.super_type.as_deref(), Some("AActor"));
+        assert!(ty.from_unreal);
+        assert!(ty.methods.contains_key("GetCachedPower"));
+        assert!(ty.properties.contains_key("CachedHealth"));
+        // Namespace "__" prefix is stripped, kind is Namespace.
+        assert!(matches!(
+            db.get_type("SomeNamespace").unwrap().kind,
+            TypeKind::Namespace
+        ));
+        // Built-ins and inherited members remain intact.
+        assert!(
+            db.members_of_type("ACachedUeActor")
+                .1
+                .iter()
+                .any(|m| m.name == "GetActorLocation")
+        );
+        let desc = db.describe_unreal_cache();
+        assert!(
+            desc.contains("2 types") && desc.contains("offline"),
+            "desc: {desc}"
+        );
+
+        // Corrupt cache -> silent 0, state untouched.
+        fs::write(&saved, "{ not valid json").unwrap();
+        let mut db = TypeDatabase::new();
+        assert_eq!(db.load_unreal_database_cache(Some(ws)), 0);
+        assert!(!db.unreal_cache_loaded);
+        assert!(db.unreal_cache_path.is_none());
+
+        // Non-object JSON -> silent 0.
+        fs::write(&saved, "[1, 2, 3]").unwrap();
+        assert_eq!(db.load_unreal_database_cache(Some(ws)), 0);
+
+        // Unreadable path (directory instead of file) -> silent 0.
+        let _ = fs::remove_file(&saved);
+        fs::create_dir_all(&saved).unwrap();
+        assert_eq!(db.load_unreal_database_cache(Some(ws)), 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

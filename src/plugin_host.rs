@@ -1,8 +1,10 @@
 //! Winc `type: "code"` plugin host (`winc-unreal-as plugin`).
 //!
 //! Responsibilities:
-//! 1. On startup, self-install/link the current executable into `~/.winc-unreal-as/bin/winc-unreal-as`
-//!    so Winc's `languageServers` and `debuggers` (`localBin`) work zero-config out of the box.
+//! 1. On startup, self-install the current executable into the user's login PATH
+//!    (`~/.local/bin/winc-unreal-as` on macOS/Linux, `%USERPROFILE%\.local\bin\winc-unreal-as.exe`
+//!    on Windows) and keep a copy in `~/.winc-unreal-as/bin/`, so Winc's `winc-unreal-as`
+//!    language server and DAP commands resolve zero-config out of the box.
 //! 2. Maintain a live status bar indicator (`winc/setStatus`) showing Unreal Editor 27099 connection
 //!    state and indexed symbol count.
 //! 3. Render the native Winc panel page (`explorer`) for browsing/searching Unreal AngelScript
@@ -23,35 +25,103 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Install (symlink or copy) the running binary into `~/.winc-unreal-as/bin/winc-unreal-as[.exe]`.
+const BIN_NAME: &str = "winc-unreal-as";
+
+/// Install the running binary into the user's PATH directory and the legacy plugin bin
+/// directory. Returns the primary (PATH) target path.
 pub fn ensure_local_bin_installed() -> io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME not set"))?;
-    let bin_dir = home.join(".winc-unreal-as").join("bin");
-    fs::create_dir_all(&bin_dir)?;
-    #[cfg(windows)]
-    let target = bin_dir.join("winc-unreal-as.exe");
-    #[cfg(not(windows))]
-    let target = bin_dir.join("winc-unreal-as");
 
-    if target == exe {
-        return Ok(target);
-    }
-    let _ = fs::remove_file(&target);
-    #[cfg(unix)]
-    {
-        if std::os::unix::fs::symlink(&exe, &target).is_err() {
-            fs::copy(&exe, &target)?;
+    let (primary, extra) = install_targets(&home, std::env::var_os("LOCALAPPDATA"));
+    let mut first_ok: Option<PathBuf> = None;
+    let mut last_err: Option<io::Error> = None;
+    for target in [primary, extra] {
+        match install_binary(&exe, &target) {
+            Ok(()) => {
+                if first_ok.is_none() {
+                    first_ok = Some(target);
+                }
+            }
+            Err(e) => last_err = Some(e),
         }
     }
-    #[cfg(not(unix))]
-    {
-        fs::copy(&exe, &target)?;
+    match (first_ok, last_err) {
+        (Some(path), _) => Ok(path),
+        (None, Some(e)) => Err(e),
+        (None, None) => Err(io::Error::other("no install targets")),
     }
-    Ok(target)
+}
+
+/// Primary target (a directory on the user's login PATH) and the secondary
+/// `~/.winc-unreal-as/bin` copy.
+///
+/// macOS/Linux: `~/.local/bin/winc-unreal-as` + `~/.winc-unreal-as/bin/winc-unreal-as`.
+/// Windows: `%USERPROFILE%\.local\bin\winc-unreal-as.exe` +
+/// `%LOCALAPPDATA%\winc-unreal-as\bin\winc-unreal-as.exe` (falling back to
+/// `~/.winc-unreal-as/bin/winc-unreal-as.exe` when `LOCALAPPDATA` is unset).
+fn install_targets(home: &Path, local_app_data: Option<std::ffi::OsString>) -> (PathBuf, PathBuf) {
+    #[cfg(windows)]
+    {
+        let file_name = format!("{BIN_NAME}.exe");
+        let primary = home.join(".local").join("bin").join(&file_name);
+        let extra_root = local_app_data
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".winc-unreal-as"));
+        let extra = extra_root.join("bin").join(file_name);
+        (primary, extra)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = local_app_data;
+        let primary = home.join(".local").join("bin").join(BIN_NAME);
+        let extra = home.join(".winc-unreal-as").join("bin").join(BIN_NAME);
+        (primary, extra)
+    }
+}
+
+/// Symlink (Unix) or copy (Windows) the running executable to `target`.
+fn install_binary(exe: &Path, target: &Path) -> io::Result<()> {
+    if target == exe {
+        return Ok(());
+    }
+    if let Some(dir) = target.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is a directory", target.display()),
+                ));
+            }
+            // Never unlink the running executable itself (it is hard-linked into the plugin).
+            if let Ok(resolved) = fs::canonicalize(target)
+                && resolved == exe
+            {
+                return Ok(());
+            }
+            if meta.file_type().is_symlink() && fs::read_link(target).is_ok_and(|p| p == exe) {
+                return Ok(());
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let _ = fs::remove_file(target);
+    #[cfg(unix)]
+    {
+        if std::os::unix::fs::symlink(exe, target).is_ok() {
+            return Ok(());
+        }
+    }
+    fs::copy(exe, target)?;
+    Ok(())
 }
 
 #[derive(Default)]
@@ -85,6 +155,11 @@ impl HostState {
         if let Some(root) = self.workspace.clone() {
             self.db.index_workspace(&root);
         }
+        // Seed offline UE reflection types before any live probe overwrites them.
+        if !self.db.unreal_cache_loaded {
+            self.db
+                .load_unreal_database_cache(self.workspace.as_deref());
+        }
     }
 
     fn probe_unreal(&mut self) -> bool {
@@ -107,6 +182,11 @@ impl HostState {
                                 Some(MessageType::DebugDatabase) => {
                                     if let Some(v) = parse_debug_database_json(&msg) {
                                         self.db.ingest_unreal_database(&v);
+                                        // Persist so the next offline launch has UE reflection.
+                                        let _ = TypeDatabase::save_unreal_database_cache(
+                                            self.workspace.as_deref(),
+                                            &v,
+                                        );
                                     }
                                 }
                                 Some(MessageType::DebugDatabaseFinished) => {
@@ -133,6 +213,19 @@ impl HostState {
 
     fn status_payload(&self) -> Value {
         let (mods, script_types, ue_types) = self.db.stats();
+        let cache_tag = if let Some(p) = &self.db.unreal_cache_path {
+            let file = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if self.locale_zh {
+                format!("，含离线 UE 缓存 {file}")
+            } else {
+                format!(", offline UE cache {file}")
+            }
+        } else {
+            String::new()
+        };
         let text = if self.db.unreal_connected {
             if self.locale_zh {
                 format!("UE-AS: 已连接 ({ue_types} 类型)")
@@ -140,13 +233,18 @@ impl HostState {
                 format!("UE-AS: Live ({ue_types} types)")
             }
         } else if self.locale_zh {
-            format!("UE-AS: 离线 ({mods} 文件 / {script_types} 类)")
+            format!("UE-AS: 离线 ({mods} 文件 / {script_types} 类){cache_tag}")
         } else {
-            format!("UE-AS: Offline ({mods} files / {script_types} types)")
+            format!("UE-AS: Offline ({mods} files / {script_types} types){cache_tag}")
         };
         let tooltip = format!(
-            "Unreal AngelScript ({}:{}) — {} scripts, {} script types, {} UE types. Click to reconnect & refresh.",
-            self.unreal_host, self.unreal_port, mods, script_types, ue_types
+            "Unreal AngelScript ({}:{}) — {} scripts, {} script types, {} UE types. {}. Click to reconnect & refresh.",
+            self.unreal_host,
+            self.unreal_port,
+            mods,
+            script_types,
+            ue_types,
+            self.db.describe_unreal_cache()
         );
         json!({
             "id": "ue-as-status",
@@ -209,7 +307,7 @@ impl HostState {
 
         let summary = if self.locale_zh {
             format!(
-                "状态：{} ({}:{}) · 本地脚本 {} 个 · 脚本类型 {} · UE 反射类型 {}",
+                "状态：{} ({}:{}) · 本地脚本 {} 个 · 脚本类型 {} · UE 反射类型 {} · {}",
                 if connected {
                     "已连接 UE Editor"
                 } else {
@@ -219,11 +317,12 @@ impl HostState {
                 self.unreal_port,
                 mods,
                 script_types,
-                ue_types
+                ue_types,
+                self.db.describe_unreal_cache()
             )
         } else {
             format!(
-                "Status: {} ({}:{}) · {} scripts · {} script types · {} UE reflection types",
+                "Status: {} ({}:{}) · {} scripts · {} script types · {} UE reflection types · {}",
                 if connected {
                     "Connected to UE Editor"
                 } else {
@@ -233,7 +332,8 @@ impl HostState {
                 self.unreal_port,
                 mods,
                 script_types,
-                ue_types
+                ue_types,
+                self.db.describe_unreal_cache()
             )
         };
 
@@ -500,5 +600,54 @@ fn apply_settings(state: &mut HostState, settings: &Value) {
         && p <= 65535
     {
         state.unreal_port = p as u16;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_targets_follow_platform_conventions() {
+        let home = Path::new("/home/tester");
+        let (primary, extra) = install_targets(home, None);
+        #[cfg(not(windows))]
+        {
+            assert_eq!(primary, home.join(".local/bin/winc-unreal-as"));
+            assert_eq!(extra, home.join(".winc-unreal-as/bin/winc-unreal-as"));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(primary, home.join(".local/bin/winc-unreal-as.exe"));
+            assert_eq!(extra, home.join(".winc-unreal-as/bin/winc-unreal-as.exe"));
+            let (_, extra_appdata) =
+                install_targets(home, Some(r"C:\Users\tester\AppData\Local".into()));
+            assert_eq!(
+                extra_appdata,
+                Path::new(r"C:\Users\tester\AppData\Local")
+                    .join(r"winc-unreal-as\bin\winc-unreal-as.exe")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_binary_symlinks_and_keeps_itself() {
+        let dir = std::env::temp_dir().join(format!("winc_as_install_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let target = dir.join("nested/bin/winc-unreal-as");
+
+        install_binary(&exe, &target).unwrap();
+        assert_eq!(fs::read_link(&target).unwrap(), exe);
+        // Idempotent: an existing symlink pointing at the same exe is left untouched.
+        install_binary(&exe, &target).unwrap();
+        assert_eq!(fs::read_link(&target).unwrap(), exe);
+        // Installing "onto itself" must not remove the file.
+        install_binary(&exe, &exe).unwrap();
+        assert!(exe.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

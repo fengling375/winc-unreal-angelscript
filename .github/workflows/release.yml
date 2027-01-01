@@ -1,0 +1,189 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, v* (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.name.outputs.name }}
+    steps:
+      - id: name
+        env:
+          INPUT: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          name="${INPUT:-$REF_NAME}"
+          case "$name" in
+            v?*) ;;
+            *) echo "Tag must start with v: $name" >&2; exit 1 ;;
+          esac
+          case "$name" in
+            *[!0-9A-Za-z._-]*) echo "Tag has unsupported characters: $name" >&2; exit 1 ;;
+          esac
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            selftest: true
+          - name: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            selftest: false
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            selftest: true
+          - name: windows-arm64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            selftest: true
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}" --no-self-update
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            export MACOSX_DEPLOYMENT_TARGET=12.0
+          fi
+          cargo build --release --locked --target "$TARGET"
+
+      - name: Self-test
+        env:
+          TARGET: ${{ matrix.target }}
+          SELFTEST: ${{ matrix.selftest }}
+        run: |
+          ext=""
+          if [ "$RUNNER_OS" = Windows ]; then ext=".exe"; fi
+          bin="target/$TARGET/release/winc-unreal-as$ext"
+          if [ "$SELFTEST" = "true" ]; then
+            "$bin" --version
+          else
+            file "$bin" | grep -q 'x86_64'
+          fi
+
+      - name: Package
+        env:
+          TARGET: ${{ matrix.target }}
+          TARGET_NAME: ${{ matrix.name }}
+        run: |
+          ext=""
+          binary="winc-unreal-as"
+          if [ "$RUNNER_OS" = Windows ]; then
+            ext=".exe"
+            binary="winc-unreal-as.exe"
+          fi
+          mkdir -p dist "stage/$TARGET_NAME"
+          cp "target/$TARGET/release/$binary" "stage/$TARGET_NAME/"
+          chmod +x "stage/$TARGET_NAME/$binary"
+          zip_name="unreal-angelscript-$TARGET_NAME.zip"
+          zip="$PWD/dist/$zip_name"
+          if [ "$RUNNER_OS" = Windows ]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path 'stage/$TARGET_NAME/*' -DestinationPath 'dist/$zip_name'"
+          else
+            (cd "stage/$TARGET_NAME" && zip -q -r "$zip" .)
+            # The zip must keep the executable bit, or macOS/Winc cannot run the binary.
+            unzip -Z "$zip" "$binary" | grep -q '^-rwx' || {
+              echo "$zip does not keep the executable bit on $binary" >&2
+              exit 1
+            }
+          fi
+          unzip -l "$zip"
+          ls -l "$zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zip-${{ matrix.name }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: [tag, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: zip-*
+          path: dist
+          merge-multiple: true
+
+      - name: Build binaries manifest
+        env:
+          TAG: ${{ needs.tag.outputs.name }}
+        run: |
+          ls -l dist
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          tag, repo = os.environ["TAG"], os.environ["GITHUB_REPOSITORY"]
+          targets = ["macos-arm64", "macos-x64", "windows-arm64", "windows-x64"]
+          binaries = {}
+          for target in targets:
+              path = Path("dist") / f"unreal-angelscript-{target}.zip"
+              if not path.is_file():
+                  raise SystemExit(f"missing {path}")
+              data = path.read_bytes()
+              binaries[target] = {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{path.name}",
+                  "sha256": hashlib.sha256(data).hexdigest(),
+                  "size": len(data),
+              }
+          manifest = {"tag": tag, "binaries": binaries}
+          Path("dist/binaries-manifest.json").write_text(
+              json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+          )
+          PY
+          cat dist/binaries-manifest.json
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.tag.outputs.name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.zip dist/binaries-manifest.json \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/*.zip dist/binaries-manifest.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$TAG" \
+              --generate-notes
+          fi
