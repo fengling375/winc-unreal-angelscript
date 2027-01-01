@@ -4,8 +4,8 @@
 //! 3. Live C++ reflection types pushed from Unreal Editor over TCP 27099 (`DebugDatabase`)
 
 use crate::as_parser::{
-    ParsedMethod, ParsedModule, ParsedParam, ParsedProperty, ParsedType, Span, TypeKind,
-    parse_module, word_context_at,
+    AccessCursor, ParsedMethod, ParsedModule, ParsedParam, ParsedProperty, ParsedType, Span,
+    TypeKind, ident_span_at, member_access_chain_in, parse_module, word_context_at,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -110,6 +110,11 @@ pub struct TypeDatabase {
     pub unreal_cache_types: usize,
     /// Path of the offline cache file used by this database (set by load/save).
     pub unreal_cache_path: Option<PathBuf>,
+    /// Method name -> return type from the last parsed script module(s); used to infer
+    /// the type of `auto X = SomeMethod(...)` locals.
+    pub type_methods: BTreeMap<String, String>,
+    /// Per-document local declarations (`ident -> declared type text`, source order).
+    pub local_decls: HashMap<String, Vec<(u32, String, String, String)>>,
 }
 
 impl TypeDatabase {
@@ -337,6 +342,8 @@ impl TypeDatabase {
     /// Parse/replace a single `.as` document and rebuild script symbol tables.
     pub fn update_document(&mut self, uri: &str, path: &str, text: String) -> ParsedModule {
         let parsed = parse_module(uri, path, &text);
+        self.local_decls
+            .insert(uri.to_owned(), collect_local_decls(&text));
         self.sources.insert(uri.to_owned(), text);
         self.modules.insert(uri.to_owned(), parsed.clone());
         self.rebuild_script_index();
@@ -346,6 +353,7 @@ impl TypeDatabase {
     pub fn remove_document(&mut self, uri: &str) {
         self.sources.remove(uri);
         self.modules.remove(uri);
+        self.local_decls.remove(uri);
         self.rebuild_script_index();
     }
 
@@ -354,10 +362,16 @@ impl TypeDatabase {
         self.global_functions.clear();
         self.mixins.clear();
         self.global_properties.clear();
+        self.type_methods.clear();
 
         for m in self.modules.values() {
             for ty in &m.types {
                 let db_ty = build_db_type(m, ty);
+                for meth in db_ty.methods.values() {
+                    self.type_methods
+                        .entry(meth.name.clone())
+                        .or_insert_with(|| meth.return_type.clone());
+                }
                 self.script_types.insert(db_ty.name.clone(), db_ty);
             }
             for func in &m.functions {
@@ -564,7 +578,20 @@ impl TypeDatabase {
     }
 
     /// Infer the type of a variable/receiver identifier in `uri` near `line`.
+    ///
+    /// Resolution order:
+    /// 1. `this` / `Super` inside a class body.
+    /// 2. The identifier is itself a known type / enum / namespace (`EDamageElement`, `FVector`).
+    /// 3. Members of the enclosing class and its inheritance chain (`HealthComp` -> `UHealthComponent`).
+    /// 4. Parameters of the enclosing method / free function (`Hit`, `const T& Name`, `T&out Name`).
+    /// 5. Explicitly typed locals (`AHeroCharacter SpawnedHero = ...;`, `FCombatHitInfo Hit;`)
+    ///    and `auto` locals whose initializer is `Cast<T>(...)`, `T(...)`, or a call to a
+    ///    known function (`auto Hero = SpawnActor(...)`).
+    /// 6. A textual fallback for any `Type ident` declaration within the preceding 60 lines.
     pub fn infer_receiver_type(&self, uri: &str, line: u32, ident: &str) -> Option<String> {
+        if ident.is_empty() {
+            return None;
+        }
         if (ident == "this" || ident == "Super" || ident == "super")
             && let Some(m) = self.modules.get(uri)
         {
@@ -582,89 +609,312 @@ impl TypeDatabase {
         if self.get_type(ident).is_some() {
             return Some(ident.to_owned());
         }
-        // Check enclosing class fields and method params
-        if let Some(m) = self.modules.get(uri) {
-            for ty in &m.types {
-                if line >= ty.span.start.line && line <= ty.span.end.line {
-                    for p in &ty.properties {
-                        if p.name == ident {
-                            return Some(normalize_type_name(&p.type_name));
-                        }
-                    }
-                    for f in &ty.methods {
-                        if line >= f.span.start.line && line <= f.span.end.line {
-                            for arg in &f.params {
-                                if arg.name == ident {
-                                    return Some(normalize_type_name(&arg.type_name));
-                                }
-                            }
-                        }
+        let m = self.modules.get(uri)?;
+        // Enclosing class: own properties first, then inherited properties along the chain.
+        for ty in &m.types {
+            if line >= ty.span.start.line && line <= ty.span.end.line {
+                for p in &ty.properties {
+                    if p.name == ident {
+                        return Some(normalize_type_name(&p.type_name));
                     }
                 }
-            }
-            for f in &m.functions {
-                if line >= f.span.start.line && line <= f.span.end.line {
-                    for arg in &f.params {
-                        if arg.name == ident {
-                            return Some(normalize_type_name(&arg.type_name));
-                        }
-                    }
+                let (props, _) = self.members_of_type(&ty.name);
+                if let Some(p) = props.iter().find(|p| p.name == ident) {
+                    return Some(normalize_type_name(&p.type_name));
                 }
             }
-            // Fallback: scan preceding lines in source for `Type ident` declaration
-            if let Some(src) = self.sources.get(uri) {
-                let preceding: Vec<&str> = src.lines().take(line as usize + 1).collect();
-                for l in preceding.into_iter().rev().take(60) {
-                    let trimmed = l.trim();
-                    // Match `ident` only at identifier boundaries so a receiver like `Cached`
-                    // is not found inside its own type name (`ACachedUeActor`).
-                    for (pos, _) in trimmed.match_indices(ident).filter(|(p, _)| {
-                        let before_ok = *p == 0
-                            || !trimmed.as_bytes()[p - 1].is_ascii_alphanumeric()
-                                && trimmed.as_bytes()[p - 1] != b'_';
-                        let end = p + ident.len();
-                        let after_ok = end >= trimmed.len()
-                            || !trimmed.as_bytes()[end].is_ascii_alphanumeric()
-                                && trimmed.as_bytes()[end] != b'_';
-                        before_ok && after_ok
-                    }) {
-                        let before = trimmed[..pos].trim();
-                        let after = &trimmed[pos + ident.len()..];
-                        // Declaration context: end of line, `;`, `=`, or a field modifier
-                        // (`in`/`out`/`const`/`&`/`<`). A trailing `.` is a member access
-                        // (the receiver itself), not the declaration site of `ident`.
-                        let after_trim = after.trim_start();
-                        let after_ok = after_trim.is_empty()
-                            || after_trim.starts_with(';')
-                            || after_trim.starts_with('=')
-                            || after_trim.starts_with('&')
-                            || after_trim.starts_with('<')
-                            || after_trim == "in"
-                            || after_trim.starts_with("in ")
-                            || after_trim == "out"
-                            || after_trim.starts_with("out ")
-                            || after_trim == "const"
-                            || after_trim.starts_with("const ");
-                        if after_ok && !before.is_empty() {
-                            let cand = before
-                                .split_whitespace()
-                                .last()
-                                .unwrap_or("")
-                                .trim_end_matches('&');
-                            if !cand.is_empty()
-                                && cand != "return"
-                                && cand != "auto"
-                                && (self.get_type(cand).is_some()
-                                    || cand.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-                            {
-                                return Some(normalize_type_name(cand));
-                            }
-                        }
+        }
+        // Enclosing method parameters, then free-function parameters.
+        for ty in &m.types {
+            for f in &ty.methods {
+                if line >= f.span.start.line
+                    && line <= f.span.end.line
+                    && let Some(arg) = f.params.iter().find(|p| p.name == ident)
+                {
+                    let ty_name = normalize_type_name(&arg.type_name);
+                    if !ty_name.is_empty() && ty_name != "auto" {
+                        return Some(ty_name);
                     }
                 }
             }
         }
+        for f in &m.functions {
+            if line >= f.span.start.line
+                && line <= f.span.end.line
+                && let Some(arg) = f.params.iter().find(|p| p.name == ident)
+            {
+                let ty_name = normalize_type_name(&arg.type_name);
+                if !ty_name.is_empty() && ty_name != "auto" {
+                    return Some(ty_name);
+                }
+            }
+        }
+        // Locals declared in this document (explicit type OR `auto = Cast<T>/FuncCall(...)`).
+        if let Some(uri_decls) = self.local_decls.get(uri) {
+            let mut found: Option<&(u32, String, String, String)> = None;
+            for d in uri_decls {
+                if d.0 <= line && d.1 == ident {
+                    found = Some(d);
+                }
+            }
+            if let Some((_, _, ty, init)) = found {
+                if !ty.is_empty() && ty != "auto" {
+                    return Some(ty.clone());
+                }
+                if !init.is_empty()
+                    && init.trim() != ident
+                    && let Some(r) = self.resolve_expression_type(init, 0)
+                {
+                    return Some(r);
+                }
+            }
+        }
+        // Other identifiers declared later on the *same* line (one-line test bodies):
+        // `void P() { Elem.; FCombatHitInfo Hit2; }` or `void P() { Elem.; default UHealthComponent HealthComp; }`.
+        if let Some(src) = self.sources.get(uri)
+            && let Some(current) = src.lines().nth(line as usize)
+        {
+            let cut = current
+                .rfind(&format!("{ident}."))
+                .or_else(|| current.rfind(&format!("{ident}::")))
+                .map(|p| p + ident.len())
+                .unwrap_or(0);
+            let tail = &current[cut..];
+            // Only declarations that come *after* the receiver use site on the same line
+            // count; explicit types only (no `auto` lookahead, to avoid ordering ambiguity).
+            let mut found: Option<String> = None;
+            for seg in tail.split([';', '{', '}']) {
+                let seg = seg.trim().trim_end_matches(',').trim();
+                if seg.is_empty() {
+                    continue;
+                }
+                if let Some(eq) = top_level_eq(seg) {
+                    let head = seg[..eq].trim();
+                    let init = seg[eq + 1..].trim();
+                    let Some((ty_text, name)) = split_type_and_name(head) else {
+                        continue;
+                    };
+                    if name != ident || init == ident {
+                        continue;
+                    }
+                    let ty = normalize_type_name(&ty_text);
+                    if !ty.is_empty() && ty != "auto" {
+                        found = Some(ty);
+                    } else if let Some(r) = self.resolve_expression_type(init, 0) {
+                        found = Some(r);
+                    }
+                } else if let Some((ty_text, name)) = split_type_and_name(seg) {
+                    let ty = normalize_type_name(&ty_text);
+                    if name == ident && !ty.is_empty() && ty != "auto" {
+                        found = Some(ty);
+                    }
+                }
+            }
+            if let Some(ty) = found {
+                return Some(ty);
+            }
+        }
+        // Textual fallback: any `Type ident` declaration within the preceding 60 lines.
+        if let Some(src) = self.sources.get(uri) {
+            let preceding: Vec<&str> = src.lines().take(line as usize + 1).collect();
+            for l in preceding.into_iter().rev().take(60) {
+                if let Some(ty_name) = self.infer_text_decl(l, ident) {
+                    return Some(ty_name);
+                }
+            }
+        }
         None
+    }
+
+    /// Strip a leading `This()` / `this.` prefix and resolve the expression to a type,
+    /// following variable references (`auto X = Y;`) a bounded number of hops.
+    fn resolve_expression_type(&self, expr: &str, hops: usize) -> Option<String> {
+        let expr = expr.trim().trim_end_matches(';').trim();
+        let expr = expr
+            .strip_prefix("This()")
+            .or_else(|| expr.strip_prefix("this"))
+            .map(|r| r.trim_start_matches(['.', '-', '>']))
+            .unwrap_or(expr)
+            .trim();
+        if expr.is_empty() {
+            return None;
+        }
+        // Plain identifier: another local (`auto X = Y;` where `Y` is a known local).
+        if expr.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && hops < 4 {
+            if let Some(found) = self.lookup_any_local_type(expr, hops + 1) {
+                return Some(found);
+            }
+            // `auto Hero = SomeClass;` -> class reference uses the class type.
+            if let Some(ty) = self.get_type(expr) {
+                return Some(ty.name.clone());
+            }
+        }
+        self.type_from_initializer(expr)
+    }
+
+    /// Best-effort type of a local `ident` declared anywhere in the workspace.
+    fn lookup_any_local_type(&self, ident: &str, hops: usize) -> Option<String> {
+        let mut uris: Vec<&String> = self.local_decls.keys().collect();
+        uris.sort();
+        for uri in uris {
+            let decls = &self.local_decls[uri];
+            if let Some(d) = decls.iter().rev().find(|d| d.1 == ident) {
+                if d.3.trim() == ident || d.1 == d.2 {
+                    continue;
+                }
+                if !d.2.is_empty() && d.2 != "auto" {
+                    return Some(d.2.clone());
+                }
+                if hops < 4 && !d.3.is_empty() {
+                    return self.resolve_expression_type(&d.3, hops);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve `/... = <expr>/` to a type:
+    /// Resolve `/... = <expr>/` to a type:
+    /// `Cast<T>(...)`, `CastEntry<T>(...)`, `T(...)` constructor, or a known function's
+    /// return type (`SpawnActor(...)`, `CalculateMitigatedDamage(...)`).
+    fn type_from_initializer(&self, init: &str) -> Option<String> {
+        let expr = init.trim().trim_end_matches(';').trim();
+        if expr.is_empty() {
+            return None;
+        }
+        for prefix in ["Cast<", "CastEntry<", "CastFrom<"] {
+            if let Some(rest) = expr.strip_prefix(prefix)
+                && let Some(close) = rest.find('>')
+            {
+                let t = normalize_type_name(&rest[..close]);
+                if !t.is_empty() {
+                    return Some(t);
+                }
+            }
+        }
+        // Constructor call `T(...)` where T is a known type.
+        let head: String = expr
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let rest = expr[head.len()..].trim_start();
+        if head.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && rest.starts_with('(')
+            && self.get_type(&head).is_some()
+        {
+            return Some(head);
+        }
+        // Function / method call `Foo(...)` whose return type is known.
+        if head.is_empty() || !rest.starts_with('(') {
+            return None;
+        }
+        let close = rest.rfind(')').unwrap_or(rest.len());
+        let args = rest[1..close].trim();
+        let mut ret = self.lookup_call_return_type(&head)?;
+        ret = normalize_type_name(&ret);
+        if ret.is_empty() || ret == "void" || ret == "auto" {
+            return None;
+        }
+        // `Cast<T>(...)` / `CastEntry<T>(...)` results carry the template argument type.
+        if ret == "Cast" || ret == "CastEntry" || ret == "CastFrom" {
+            return generic_template_arg(args);
+        }
+        Some(ret)
+    }
+
+    /// Return type of a free function, global method, or a method declared on any known type.
+    fn lookup_call_return_type(&self, func_name: &str) -> Option<String> {
+        if let Some(f) = self.global_functions.get(func_name) {
+            return Some(f.return_type.clone());
+        }
+        if let Some(ret) = self.type_methods.get(func_name) {
+            return Some(ret.clone());
+        }
+        let mut best: Option<&str> = None;
+        for ty in self.script_types.values().chain(self.unreal_types.values()) {
+            if let Some(m) = ty.methods.get(func_name) {
+                let ret = m.return_type.as_str();
+                if ret.is_empty() || ret == "void" || ret == "auto" {
+                    continue;
+                }
+                if best.is_none() || ret.len() > best.unwrap_or("").len() {
+                    best = Some(ret);
+                }
+            }
+        }
+        best.map(str::to_owned)
+    }
+
+    /// Textual fallback: find `ident` in `Type ident` declaration position anywhere on the line.
+    fn infer_text_decl(&self, raw_line: &str, ident: &str) -> Option<String> {
+        let trimmed = raw_line.trim();
+        for (pos, _) in trimmed.match_indices(ident).filter(|(p, _)| {
+            let before_ok = *p == 0
+                || !trimmed.as_bytes()[p - 1].is_ascii_alphanumeric()
+                    && trimmed.as_bytes()[p - 1] != b'_'
+                    && trimmed.as_bytes()[p - 1] != b'.'
+                    && trimmed.as_bytes()[p - 1] != b':'
+                    && trimmed.as_bytes()[p - 1] != b'>';
+            let end = p + ident.len();
+            let after_ok = end >= trimmed.len()
+                || !trimmed.as_bytes()[end].is_ascii_alphanumeric()
+                    && trimmed.as_bytes()[end] != b'_';
+            before_ok && after_ok
+        }) {
+            let before = trimmed[..pos].trim();
+            let after = &trimmed[pos + ident.len()..];
+            // Declaration context: end of line, `;`, `=`, or a field modifier
+            // (`in`/`out`/`const`/`&`/`<`). A trailing `.` is a member access
+            // (the receiver itself), not the declaration site of `ident`.
+            let after_trim = after.trim_start();
+            let after_ok = after_trim.is_empty()
+                || after_trim.starts_with(';')
+                || after_trim.starts_with('=')
+                || after_trim.starts_with('&')
+                || after_trim.starts_with('<')
+                || after_trim == "in"
+                || after_trim.starts_with("in ")
+                || after_trim == "out"
+                || after_trim.starts_with("out ")
+                || after_trim == "const"
+                || after_trim.starts_with("const ");
+            if after_ok && !before.is_empty() {
+                let cand = before
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or("")
+                    .trim_end_matches('&');
+                if !cand.is_empty()
+                    && cand != "return"
+                    && cand != "auto"
+                    && (self.get_type(cand).is_some()
+                        || cand.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+                {
+                    return Some(normalize_type_name(cand));
+                }
+            }
+        }
+        None
+    }
+
+    /// Walk a receiver chain (`SpawnedHero.HealthComp.` -> `["SpawnedHero", "HealthComp"]`)
+    /// through local/field types and return the type of its last receiver, plus whether the
+    /// chain is a pure `::` enum access.
+    fn chain_receiver_type(
+        &self,
+        uri: &str,
+        line: u32,
+        chain: &crate::as_parser::MemberAccessChain,
+    ) -> Option<(String, bool)> {
+        let head = chain.receivers.first()?;
+        let is_enum_chain = chain.op == crate::as_parser::MemberAccessOp::DoubleColon;
+        let mut cur = self.infer_receiver_type(uri, line, head)?;
+        for step in &chain.receivers[1..] {
+            let (props, _) = self.members_of_type(&cur);
+            let p = props.into_iter().find(|p| &p.name == step)?;
+            cur = normalize_type_name(&p.type_name);
+        }
+        Some((cur, is_enum_chain))
     }
 
     pub fn find_definition(&self, uri: &str, line: u32, col: u32) -> Option<SymbolLocation> {
@@ -672,6 +922,37 @@ impl TypeDatabase {
         let (word, recv, _is_ns) = word_context_at(src, line, col);
         if word.is_empty() {
             return None;
+        }
+        // Receiver chain (`SpawnedHero.HealthComp.ApplyHit|`, `GetOwner().GetActorLocation|`).
+        if let Some(line_str) = src.lines().nth(line as usize) {
+            let (tok_start, tok_end) = ident_span_at(line_str, col);
+            let chain = member_access_chain_in(line_str, AccessCursor::span(tok_start, tok_end))
+                .or_else(|| {
+                    let (word, _, _) = word_context_at(src, line, col);
+                    chain_before_word(line_str, tok_start, &word)
+                });
+            if let Some(chain) = chain
+                && let Some((r_type, _)) = self.chain_receiver_type(uri, line, &chain)
+            {
+                let (props, meths) = self.members_of_type(&r_type);
+                if let Some(p) = props.into_iter().find(|p| p.name == word)
+                    && p.location.is_some()
+                {
+                    return p.location;
+                }
+                if let Some(m) = meths.into_iter().find(|m| m.name == word)
+                    && m.location.is_some()
+                {
+                    return m.location;
+                }
+                // Enum members through a chain (`SomeStruct.Element.Fire`).
+                if let Some(ty) = self.get_type(&r_type)
+                    && let Some((_, loc)) = ty.enum_values.iter().find(|(n, _)| n == &word)
+                    && loc.is_some()
+                {
+                    return loc.clone();
+                }
+            }
         }
         if let Some(r) = recv {
             if let Some(r_type) = self.infer_receiver_type(uri, line, &r) {
@@ -749,6 +1030,75 @@ impl TypeDatabase {
         let (word, recv, _is_ns) = word_context_at(src, line, col);
         if word.is_empty() {
             return None;
+        }
+
+        // Receiver chain (`SpawnedHero.HealthComp.ApplyHit`, `Hit.RawDamage`, `a.get().b`).
+        if let Some(line_str) = src.lines().nth(line as usize) {
+            let (tok_start, tok_end) = ident_span_at(line_str, col);
+            let chain = member_access_chain_in(line_str, AccessCursor::span(tok_start, tok_end))
+                .or_else(|| {
+                    let (word, _, _) = word_context_at(src, line, col);
+                    chain_before_word(line_str, tok_start, &word)
+                });
+            if let Some(chain) = chain
+                && let Some((r_type, _)) = self.chain_receiver_type(uri, line, &chain)
+            {
+                let (props, meths) = self.members_of_type(&r_type);
+                if let Some(m) = meths.into_iter().find(|m| m.name == word) {
+                    let mut md = format!("```angelscript\n{}\n```", m.signature());
+                    if let Some(doc) = m.doc {
+                        md.push_str("\n\n");
+                        md.push_str(&doc);
+                    }
+                    return Some(md);
+                }
+                if let Some(p) = props.into_iter().find(|p| p.name == word) {
+                    let mut md =
+                        format!("```angelscript\n{} {}.{}\n```", p.type_name, r_type, p.name);
+                    if let Some(doc) = p.doc {
+                        md.push_str("\n\n");
+                        md.push_str(&doc);
+                    }
+                    return Some(md);
+                }
+                if let Some(ty) = self.get_type(&r_type)
+                    && ty.kind == TypeKind::Enum
+                    && ty.enum_values.iter().any(|(n, _)| n == &word)
+                {
+                    let mut md =
+                        format!("```angelscript\n{}::{} : {}\n```", ty.name, word, ty.name);
+                    let source = if ty.from_unreal {
+                        "Unreal C++ Reflection"
+                    } else {
+                        "AngelScript Module"
+                    };
+                    md.push_str(&format!("\n*{source}*"));
+                    if let Some(doc) = &ty.doc {
+                        md.push_str("\n\n");
+                        md.push_str(doc);
+                    }
+                    return Some(md);
+                }
+            }
+        }
+        // Enum member access (`EDamageElement.Fire` / `EDamageElement::Fire`).
+        if let Some(r) = recv.as_deref()
+            && let Some(ty) = self.get_type(r)
+            && ty.kind == TypeKind::Enum
+            && ty.enum_values.iter().any(|(n, _)| n == &word)
+        {
+            let mut md = format!("```angelscript\n{}::{} : {}\n```", ty.name, word, ty.name);
+            let source = if ty.from_unreal {
+                "Unreal C++ Reflection"
+            } else {
+                "AngelScript Module"
+            };
+            md.push_str(&format!("\n*{source}*"));
+            if let Some(doc) = &ty.doc {
+                md.push_str("\n\n");
+                md.push_str(doc);
+            }
+            return Some(md);
         }
 
         if let Some(r) = recv
@@ -989,6 +1339,24 @@ impl TypeDatabase {
         loaded
     }
 
+    /// Remove the workspace's offline UE reflection cache file (if present), reset
+    /// [`TypeDatabase::unreal_types`] back to the built-in seeds and clear the cache state.
+    /// Returns `true` when a cache file existed and was removed.
+    pub fn clear_unreal_database_cache(&mut self, workspace_root: Option<&Path>) -> bool {
+        let mut removed = false;
+        if let Some(path) = Self::cache_path_for_workspace(workspace_root)
+            && path.is_file()
+        {
+            removed = fs::remove_file(&path).is_ok();
+        }
+        self.unreal_types.clear();
+        self.seed_builtins();
+        self.unreal_cache_loaded = false;
+        self.unreal_cache_types = 0;
+        self.unreal_cache_path = None;
+        removed
+    }
+
     /// One-line, human-readable description of the offline UE reflection cache state,
     /// e.g. `UE cache: 1 type from /cache/<hash>.ue-db.json (offline)`.
     pub fn describe_unreal_cache(&self) -> String {
@@ -1006,6 +1374,149 @@ impl TypeDatabase {
             (false, false) => "UE cache: none loaded".to_owned(),
         }
     }
+}
+
+/// Chain for a member token that is truncated in source: completion may call this with
+/// `word` = identifier being typed, which is not present in `line` after `tok_start`.
+/// Scans `line[..tok_start]` for the operator and receivers ending there.
+fn chain_before_word(
+    line: &str,
+    tok_start: u32,
+    word: &str,
+) -> Option<crate::as_parser::MemberAccessChain> {
+    if word.is_empty() {
+        return None;
+    }
+    let mut chain = member_access_chain_in(line, AccessCursor::at(tok_start))?;
+    chain.has_member_token = true;
+    chain.cursor_start = tok_start;
+    Some(chain)
+}
+
+/// Extract `(line_index, ident, declared_type, initializer)` local declarations.
+/// Used so `auto` locals can be resolved against their own initializer at the right scope.
+fn collect_local_decls(src: &str) -> Vec<(u32, String, String, String)> {
+    let mut out = Vec::new();
+    for (line_idx, raw) in src.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("/*")
+            || trimmed.starts_with('#')
+        {
+            continue;
+        }
+        // Split `void P() { auto X = ...; Y = ...; }` into statement-level segments.
+        for seg in trimmed.split([';', '{', '}']) {
+            let seg = seg.trim();
+            if seg.is_empty() {
+                continue;
+            }
+            let Some(eq) = top_level_eq(seg) else {
+                continue;
+            };
+            let head = seg[..eq].trim();
+            let init = seg[eq + 1..].trim();
+            // Only scan statements that look like simple local declarations. A statement
+            // starting with a lowercase keyword (`if`, `for`, `return`, ...) is never a
+            // declaration; `auto`, `const`, `default` and `private` are allowed modifiers.
+            if !head.is_empty()
+                && head.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && !head.starts_with("auto ")
+                && !head.starts_with("const ")
+                && !head.starts_with("default ")
+                && !head.starts_with("private ")
+                && !head.starts_with("protected ")
+            {
+                continue;
+            }
+            // Walk identifiers in `head` from the end: `[attr] Type [*|&] ident`.
+            let Some((ty_text, ident)) = split_type_and_name(head) else {
+                continue;
+            };
+            let ty = normalize_type_name(&ty_text);
+            if ident.is_empty() || ty.is_empty() {
+                continue;
+            }
+            out.push((line_idx as u32, ident, ty, init.to_owned()));
+        }
+    }
+    out
+}
+
+/// Split `[modifiers] Type [*|&] ident` into `(type_text, ident)`.
+fn split_type_and_name(head: &str) -> Option<(String, String)> {
+    let mut end = head.len();
+    // Drop trailing `*`/`&`/whitespace.
+    while end > 0 && matches!(head.as_bytes()[end - 1], b' ' | b'\t' | b'&' | b'*') {
+        end -= 1;
+    }
+    let bytes = head.as_bytes();
+    let mut ident_end = end;
+    while ident_end > 0
+        && (bytes[ident_end - 1].is_ascii_alphanumeric() || bytes[ident_end - 1] == b'_')
+    {
+        ident_end -= 1;
+    }
+    let ident = head[ident_end..end].to_owned();
+    if ident.is_empty() || ident.chars().next()?.is_ascii_digit() {
+        return None;
+    }
+    let before = head[..ident_end].trim_end();
+    // Strip trailing `&`/`*` after the type.
+    let before = before.trim_end_matches(['&', '*', '!']).trim_end();
+    if before.is_empty() {
+        return None;
+    }
+    // Type is the last whitespace-delimited token, unless it is a generic `<...>`
+    // instantiation with inner spaces (`TSubclassOf<AHeroCharacter>`, `TMap<FName, int>`).
+    let mut ty_start = before
+        .rfind(|c: char| c.is_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    if before[ty_start..].contains('<') {
+        // Walk back to the token that opens the generic.
+        let open = before[ty_start..].find('<').map(|i| ty_start + i)?;
+        ty_start = before[..open]
+            .rfind(|c: char| c.is_whitespace())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+    }
+    let ty_text = before[ty_start..].trim();
+    if ty_text.is_empty() || !ty_text.chars().next()?.is_ascii_alphabetic() {
+        return None;
+    }
+    // Reject statements (`return X = ...`, `if (X = ...)`, member access lhs `a.b = ...`).
+    let prev_word = before[..ty_start].split_whitespace().last().unwrap_or("");
+    if matches!(
+        prev_word,
+        "return" | "if" | "else" | "while" | "for" | "case" | "new" | "delete"
+    ) || ty_text.contains('.')
+        || ty_text.contains(':')
+        || ty_text.starts_with('(')
+    {
+        return None;
+    }
+    Some((ty_text.to_owned(), ident))
+}
+
+/// Index of the first `=` that is not part of `==`, `!=`, `<=`, `>=`, `+=`, etc.
+/// Brackets are NOT tracked depth-wise: one-line bodies such as
+/// `void P() { auto X = Cast<A>(this); X.; }` put the declaration inside an unclosed `{`,
+/// and a generic `<T>` in the initializer must not confuse the scan.
+fn top_level_eq(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'=' {
+            let prev = if i > 0 { bytes[i - 1] } else { 0 };
+            let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+            if prev != b'!' && prev != b'<' && prev != b'>' && prev != b'=' && next != b'=' {
+                return Some(i);
+            }
+        }
+    }
+    None
 }
 
 /// FNV-1a 64-bit hash rendered as lowercase hex (zero-padded to 16 chars).
@@ -1127,16 +1638,48 @@ fn parsed_prop_to_db(m: &ParsedModule, p: &ParsedProperty) -> DbProperty {
 }
 
 pub fn normalize_type_name(raw: &str) -> String {
-    let trimmed = raw
-        .trim()
-        .trim_start_matches("const ")
-        .trim_end_matches('&')
-        .trim_end_matches("in")
-        .trim_end_matches("out")
-        .trim();
+    let mut trimmed = raw.trim();
+    // Strip parameter direction / const modifiers that precede or follow the type name:
+    // `const T&`, `T& out`, `T out`, `T in`, `T&in`.
+    loop {
+        let before = trimmed;
+        for prefix in ["const ", "inout ", "out ", "in "] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                trimmed = rest.trim_start();
+            }
+        }
+        for suffix in [
+            " const", "& inout", "&out", "&out ", "& out", "& in", "&in", "&", " out", " in",
+        ] {
+            if let Some(rest) = trimmed.strip_suffix(suffix) {
+                trimmed = rest.trim_end();
+            }
+        }
+        if trimmed == before {
+            break;
+        }
+    }
+    let trimmed = trimmed.trim();
     match trimmed.find('<') {
         Some(idx) => trimmed[..idx].trim().to_owned(),
         None => trimmed.to_owned(),
+    }
+}
+
+/// If `raw_type` is a generic instantiation (`TArray<FVector>`, `TSubclassOf<AHeroCharacter>`),
+/// return the first template argument normalised.
+pub fn generic_template_arg(raw_type: &str) -> Option<String> {
+    let start = raw_type.find('<')?;
+    let end = raw_type.rfind('>')?;
+    if end <= start + 1 {
+        return None;
+    }
+    let inner = raw_type[start + 1..end].trim();
+    let first = inner.split(',').next()?.trim();
+    if first.is_empty() {
+        None
+    } else {
+        Some(normalize_type_name(first))
     }
 }
 
@@ -1243,6 +1786,258 @@ class UHeroCombatComp : UMyNativeComponent
         ));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn parses_default_property_macro_property_and_infers_member_and_enum_types() {
+        let mut db = TypeDatabase::new();
+        let src_all = r#"UENUM()
+enum EDamageElement
+{
+    Fire,
+    Ice,
+    Lightning,
+    Physical,
+};
+
+USTRUCT()
+struct FCombatHitInfo
+{
+    float32 RawDamage = 25.0f;
+    float32 Armor = 0.0f;
+    EDamageElement Element = EDamageElement.Physical;
+};
+
+UCLASS()
+class UHealthComponent : UActorComponent
+{
+    UPROPERTY(EditAnywhere, BlueprintReadOnly)
+    float32 MaxHealth = 100.0f;
+
+    float32 ApplyHit(FCombatHitInfo Hit) { return Hit.RawDamage; }
+};
+
+UCLASS()
+class AHeroCharacter : ACharacter
+{
+    UPROPERTY(DefaultComponent, Category = "Hero")
+    UHealthComponent HealthComp;
+
+    default UHealthComponent DefaultComp;
+
+    UPROPERTY(EditAnywhere)
+    float32 MaxHealth = 100.0f;
+
+    UFUNCTION(BlueprintCallable)
+    void TakeHit(FCombatHitInfo Hit) { }
+
+    void Tick()
+    {
+        FCombatHitInfo LocalHit;
+        AHeroCharacter SpawnedHero = this;
+        const UHealthComponent& CompRef = HealthComp;
+        auto CastComp = Cast<UHealthComponent>(this);
+        HealthComp.ApplyHit;
+        DefaultComp.ApplyHit;
+        LocalHit.RawDamage;
+        SpawnedHero.TakeHit;
+        CompRef.MaxHealth;
+        CastComp.ApplyHit;
+        EDamageElement::;
+        EDamageElement.;
+    }
+};
+"#;
+        db.update_document("file:///Script/Hero.as", "/Script/Hero.as", src_all.into());
+
+        // `UPROPERTY(DefaultComponent)` + following line, and `default UHealthComponent X;`
+        let hero = db.get_type("AHeroCharacter").unwrap();
+        assert!(
+            hero.properties.contains_key("HealthComp"),
+            "HealthComp missing"
+        );
+        assert!(
+            hero.properties.contains_key("DefaultComp"),
+            "DefaultComp missing"
+        );
+        assert_eq!(hero.properties["HealthComp"].type_name, "UHealthComponent");
+
+        // Enum values after both `::` and `.`
+        let en = db.get_type("EDamageElement").unwrap();
+        assert_eq!(en.kind, TypeKind::Enum);
+        let names: Vec<&str> = en.enum_values.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["Fire", "Ice", "Lightning", "Physical"]);
+
+        // Member inference from field, default field, local and parameter.
+        assert_eq!(
+            db.infer_receiver_type("file:///Script/Hero.as", 45, "HealthComp"),
+            Some("UHealthComponent".to_owned())
+        );
+        assert_eq!(
+            db.infer_receiver_type("file:///Script/Hero.as", 45, "DefaultComp"),
+            Some("UHealthComponent".to_owned())
+        );
+        assert_eq!(
+            db.infer_receiver_type("file:///Script/Hero.as", 45, "LocalHit"),
+            Some("FCombatHitInfo".to_owned())
+        );
+        assert_eq!(
+            db.infer_receiver_type("file:///Script/Hero.as", 45, "SpawnedHero"),
+            Some("AHeroCharacter".to_owned())
+        );
+        assert_eq!(
+            db.infer_receiver_type("file:///Script/Hero.as", 45, "CastComp"),
+            Some("UHealthComponent".to_owned())
+        );
+        assert_eq!(
+            db.infer_receiver_type("file:///Script/Hero.as", 45, "CompRef"),
+            Some("UHealthComponent".to_owned())
+        );
+
+        // Definition of enum members via `::` and `.` resolves to the enum value spans.
+        let src = db.sources.get("file:///Script/Hero.as").unwrap().clone();
+        let fire_span = en.enum_values[0].1.clone().unwrap();
+        assert_eq!(
+            fire_span.span.start.line, 3,
+            "Fire span {:?}",
+            fire_span.span
+        );
+        let local_line = src
+            .lines()
+            .position(|l| l.contains("EDamageElement::;"))
+            .unwrap() as u32;
+        // `EDamageElement::Fire` / `EDamageElement.Fire` hover through the enum path:
+        assert!(
+            db.hover_markdown("file:///Script/Hero.as", local_line, 9)
+                .is_some()
+        );
+        let use_line = src
+            .lines()
+            .position(|l| l.contains("EDamageElement Element = EDamageElement.Physical;"))
+            .unwrap() as u32;
+        let colon = src
+            .lines()
+            .nth(use_line as usize)
+            .unwrap()
+            .find("EDamageElement.Physical")
+            .unwrap();
+        let def = db
+            .find_definition(
+                "file:///Script/Hero.as",
+                use_line,
+                (colon + "EDamageElement.".len()) as u32,
+            )
+            .expect("definition of enum member via '.'");
+        assert_eq!(def.span, en.enum_values[3].1.clone().unwrap().span);
+        assert_eq!(def.span.start.line, 6, "Physical span {:?}", def.span);
+
+        // clear_unreal_database_cache resets unreal_types to the built-in seed set.
+        let ws = Path::new("/proj/ClearCacheUnit");
+        let mut fresh = TypeDatabase::new();
+        fresh.unreal_types.insert(
+            "ACachedOnlyType".into(),
+            DbType {
+                name: "ACachedOnlyType".into(),
+                kind: TypeKind::Class,
+                super_type: Some("AActor".into()),
+                doc: None,
+                location: None,
+                from_unreal: true,
+                properties: BTreeMap::new(),
+                methods: BTreeMap::new(),
+                enum_values: Vec::new(),
+            },
+        );
+        fresh.unreal_cache_loaded = true;
+        fresh.unreal_cache_types = 1;
+        fresh.unreal_cache_path = Some(PathBuf::from("/tmp/does-not-exist.ue-db.json"));
+        assert!(!fresh.clear_unreal_database_cache(Some(ws)));
+        assert!(fresh.get_type("ACachedOnlyType").is_none());
+        assert!(fresh.get_type("AActor").is_some());
+        assert!(!fresh.unreal_cache_loaded);
+        assert_eq!(fresh.unreal_cache_types, 0);
+        assert!(fresh.unreal_cache_path.is_none());
+        assert!(fresh.get_type("FVector").is_some());
+    }
+
+    #[test]
+    fn chained_receiver_hover_and_definition_resolve_through_fields() {
+        let mut db = TypeDatabase::new();
+        let src = r#"UCLASS()
+class UHealthComponent : UActorComponent
+{
+    UPROPERTY(EditAnywhere)
+    float32 MaxHealth = 100.0f;
+
+    float32 ApplyHit(FCombatHitInfo Hit) { return Hit.RawDamage; }
+};
+
+USTRUCT()
+struct FCombatHitInfo
+{
+    float32 RawDamage = 25.0f;
+};
+
+UCLASS()
+class AHeroCharacter : ACharacter
+{
+    UPROPERTY(DefaultComponent)
+    UHealthComponent HealthComp;
+};
+
+UCLASS()
+class ASandboxGameMode : AGameModeBase
+{
+    private AHeroCharacter SpawnedHero = nullptr;
+
+    void StartPlay()
+    {
+        SpawnedHero.HealthComp.ApplyHit;
+        SpawnedHero.HealthComp.MaxHealth;
+    }
+};
+"#;
+        db.update_document("file:///Script/Chain.as", "/Script/Chain.as", src.into());
+        let lines: Vec<&str> = src.lines().collect();
+        let apply_line = lines
+            .iter()
+            .position(|l| l.trim() == "SpawnedHero.HealthComp.ApplyHit;")
+            .unwrap() as u32;
+        let max_line = lines
+            .iter()
+            .position(|l| l.trim() == "SpawnedHero.HealthComp.MaxHealth;")
+            .unwrap() as u32;
+        let apply_col =
+            (lines[apply_line as usize].find("ApplyHit").unwrap() + "ApplyHit".len() - 2) as u32;
+        let max_col = (lines[max_line as usize].find("MaxHealth").unwrap() + 2) as u32;
+
+        let hover = db
+            .hover_markdown("file:///Script/Chain.as", apply_line, apply_col)
+            .expect("hover through chain");
+        assert!(
+            hover.contains("float32 ApplyHit(FCombatHitInfo Hit)"),
+            "hover: {hover}"
+        );
+        let def = db
+            .find_definition("file:///Script/Chain.as", apply_line, apply_col)
+            .expect("definition through chain");
+        let apply_def_line = lines
+            .iter()
+            .position(|l| l.contains("float32 ApplyHit("))
+            .unwrap() as u32;
+        assert_eq!(def.span.start.line, apply_def_line);
+        assert_eq!(
+            def.span.start.col as usize,
+            lines[apply_def_line as usize].find("ApplyHit").unwrap()
+        );
+
+        let hover_prop = db
+            .hover_markdown("file:///Script/Chain.as", max_line, max_col)
+            .expect("property hover through chain");
+        assert!(
+            hover_prop.contains("float32 UHealthComponent.MaxHealth"),
+            "hover: {hover_prop}"
+        );
     }
 
     #[test]

@@ -10,5 +10,11 @@
   "menu.explorer": "Open Unreal AS Explorer",
   "status.connected": "UE-AS: Connected",
   "status.offline": "UE-AS: Offline",
-  "failed": "Unreal AngelScript plugin operation failed"
+  "failed": "Unreal AngelScript plugin operation failed",
+  "status.cache": "UE cache",
+  "status.cache.none": "UE cache: none loaded",
+  "explorer.cacheState": "UE cache: {types} types from {file}",
+  "button.reconnect": "Reconnect UE",
+  "button.clearCache": "Clear UE Cache",
+  "button.refresh": "Refresh"
 }

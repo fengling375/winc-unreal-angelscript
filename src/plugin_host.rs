@@ -211,41 +211,90 @@ impl HostState {
         }
     }
 
+    /// Chinese one-line description of the offline UE reflection cache state.
+    fn describe_cache_zh(&self) -> String {
+        let n = self.db.unreal_cache_types;
+        let path = self
+            .db
+            .unreal_cache_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        match (self.db.unreal_cache_loaded, self.db.unreal_connected) {
+            (true, true) => format!("离线缓存：{n} 个类型，来自 {path}（已由在线 UE 刷新）"),
+            (true, false) => format!("离线缓存：{n} 个类型，来自 {path}（离线）"),
+            (false, true) => "离线缓存：已连接在线 UE".to_owned(),
+            (false, false) => "离线缓存：未加载".to_owned(),
+        }
+    }
+
+    fn send_status(&self, writer: &Arc<Mutex<Box<dyn Write + Send>>>) {
+        send_msg(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "winc/setStatus",
+                "params": self.status_payload()
+            }),
+        );
+    }
+
+    fn send_explorer(&mut self, writer: &Arc<Mutex<Box<dyn Write + Send>>>, tab: u64) {
+        let payload = self.render_explorer_nodes(tab);
+        send_msg(
+            writer,
+            &json!({"jsonrpc": "2.0", "method": "winc/render", "params": payload}),
+        );
+    }
+
     fn status_payload(&self) -> Value {
         let (mods, script_types, ue_types) = self.db.stats();
-        let cache_tag = if let Some(p) = &self.db.unreal_cache_path {
-            let file = p
-                .file_name()
+        let cache_file = self.db.unreal_cache_path.as_ref().map(|p| {
+            p.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if self.locale_zh {
-                format!("，含离线 UE 缓存 {file}")
-            } else {
-                format!(", offline UE cache {file}")
-            }
-        } else {
-            String::new()
+                .unwrap_or_else(|| p.display().to_string())
+        });
+        let cache_types = self.db.unreal_cache_types;
+        let cache_tag_zh = match (&cache_file, self.db.unreal_cache_loaded) {
+            (Some(file), true) => format!("，离线缓存 {cache_types} 类型（{file}）"),
+            _ => String::new(),
+        };
+        let cache_tag_en = match (&cache_file, self.db.unreal_cache_loaded) {
+            (Some(file), true) => format!(", offline cache {cache_types} types ({file})"),
+            _ => String::new(),
         };
         let text = if self.db.unreal_connected {
             if self.locale_zh {
-                format!("UE-AS: 已连接 ({ue_types} 类型)")
+                format!("UE-AS: 已连接 ({ue_types} 类型){cache_tag_zh}")
             } else {
-                format!("UE-AS: Live ({ue_types} types)")
+                format!("UE-AS: Connected ({ue_types} types){cache_tag_en}")
             }
         } else if self.locale_zh {
-            format!("UE-AS: 离线 ({mods} 文件 / {script_types} 类){cache_tag}")
+            format!("UE-AS: 离线 ({mods} 文件 / {script_types} 类){cache_tag_zh}")
         } else {
-            format!("UE-AS: Offline ({mods} files / {script_types} types){cache_tag}")
+            format!("UE-AS: Offline ({mods} files / {script_types} types){cache_tag_en}")
         };
-        let tooltip = format!(
-            "Unreal AngelScript ({}:{}) — {} scripts, {} script types, {} UE types. {}. Click to reconnect & refresh.",
-            self.unreal_host,
-            self.unreal_port,
-            mods,
-            script_types,
-            ue_types,
-            self.db.describe_unreal_cache()
-        );
+        let tooltip = if self.locale_zh {
+            format!(
+                "Unreal AngelScript ({}:{}) — {} 个脚本、{} 个脚本类型、{} 个 UE 类型。{}. 点击重新连接并刷新。",
+                self.unreal_host,
+                self.unreal_port,
+                mods,
+                script_types,
+                ue_types,
+                self.describe_cache_zh()
+            )
+        } else {
+            format!(
+                "Unreal AngelScript ({}:{}) — {} scripts, {} script types, {} UE types. {}. Click to reconnect & refresh.",
+                self.unreal_host,
+                self.unreal_port,
+                mods,
+                script_types,
+                ue_types,
+                self.db.describe_unreal_cache()
+            )
+        };
         json!({
             "id": "ue-as-status",
             "text": text,
@@ -305,6 +354,17 @@ impl HostState {
             tab.hits = hits;
         }
 
+        let cache_state = if self.locale_zh {
+            self.describe_cache_zh()
+        } else {
+            self.db.describe_unreal_cache()
+        };
+        let cache_file = self
+            .db
+            .unreal_cache_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "-".to_owned());
         let summary = if self.locale_zh {
             format!(
                 "状态：{} ({}:{}) · 本地脚本 {} 个 · 脚本类型 {} · UE 反射类型 {} · {}",
@@ -318,7 +378,7 @@ impl HostState {
                 mods,
                 script_types,
                 ue_types,
-                self.db.describe_unreal_cache()
+                cache_state
             )
         } else {
             format!(
@@ -333,12 +393,30 @@ impl HostState {
                 mods,
                 script_types,
                 ue_types,
-                self.db.describe_unreal_cache()
+                cache_state
             )
+        };
+        let cache_detail = if self.locale_zh {
+            if self.db.unreal_cache_loaded {
+                format!(
+                    "离线缓存：已加载 {} 个 UE 类型 · 缓存文件：{}",
+                    self.db.unreal_cache_types, cache_file
+                )
+            } else {
+                "离线缓存：未加载（将使用内置类型）".to_owned()
+            }
+        } else if self.db.unreal_cache_loaded {
+            format!(
+                "Offline cache: {} UE types loaded · cache file: {}",
+                self.db.unreal_cache_types, cache_file
+            )
+        } else {
+            "Offline cache: none loaded (built-in types only)".to_owned()
         };
 
         let mut children = vec![
             json!({ "type": "text", "text": summary }),
+            json!({ "type": "text", "text": cache_detail }),
             json!({
                 "type": "box",
                 "direction": "row",
@@ -353,7 +431,24 @@ impl HostState {
                     {
                         "type": "button",
                         "id": "refresh",
-                        "label": if self.locale_zh { "刷新 & 重连 UE" } else { "Refresh & Reconnect UE" }
+                        "label": if self.locale_zh { "刷新" } else { "Refresh" }
+                    }
+                ]
+            }),
+            json!({
+                "type": "box",
+                "direction": "row",
+                "gap": 8,
+                "children": [
+                    {
+                        "type": "button",
+                        "id": "reconnect",
+                        "label": if self.locale_zh { "重新连接 UE" } else { "Reconnect UE" }
+                    },
+                    {
+                        "type": "button",
+                        "id": "clear_cache",
+                        "label": if self.locale_zh { "清空反射缓存" } else { "Clear UE Cache" }
                     }
                 ]
             }),
@@ -542,19 +637,27 @@ fn run_plugin_host_io<R: io::BufRead>(
                     if btn == "refresh" {
                         state.refresh_workspace();
                         state.probe_unreal();
-                        send_msg(
-                            &writer,
-                            &json!({
-                                "jsonrpc": "2.0",
-                                "method": "winc/setStatus",
-                                "params": state.status_payload()
-                            }),
-                        );
-                        let payload = state.render_explorer_nodes(tab);
-                        send_msg(
-                            &writer,
-                            &json!({"jsonrpc": "2.0", "method": "winc/render", "params": payload}),
-                        );
+                        state.send_status(&writer);
+                        state.send_explorer(&writer, tab);
+                    } else if btn == "reconnect" {
+                        // Force a fresh probe of `unrealHost:unrealPort` (even when a previous
+                        // probe succeeded), drop any stale offline cache so the live UE
+                        // reflection replaces it, then refresh workspace + status bar.
+                        state
+                            .db
+                            .clear_unreal_database_cache(state.workspace.as_deref());
+                        state.refresh_workspace();
+                        state.probe_unreal();
+                        state.send_status(&writer);
+                        state.send_explorer(&writer, tab);
+                    } else if btn == "clear_cache" {
+                        // Drop the workspace cache file and fall back to built-in seeds.
+                        // No re-probe here so offline users see the cleared state immediately.
+                        state
+                            .db
+                            .clear_unreal_database_cache(state.workspace.as_deref());
+                        state.send_status(&writer);
+                        state.send_explorer(&writer, tab);
                     } else if let Some(idx_str) = btn.strip_prefix("open-")
                         && let Ok(idx) = idx_str.parse::<usize>()
                         && let Some(hit) = state.tabs.get(&tab).and_then(|t| t.hits.get(idx))

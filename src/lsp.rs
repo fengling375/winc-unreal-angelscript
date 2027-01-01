@@ -1,7 +1,7 @@
 //! Standard stdio Language Server Protocol (LSP) server for Unreal Engine AngelScript.
 //! Combines offline pure-Rust `.as` workspace indexing with live Unreal Editor TCP 27099 reflection.
 
-use crate::as_parser::{Span, TypeKind, word_context_at};
+use crate::as_parser::{Span, TypeKind, ident_span_at, member_access_chain_at, word_context_at};
 use crate::type_db::{TypeDatabase, path_to_uri, uri_to_path};
 use crate::unreal_protocol::{
     FrameDecoder, MessageType, build_disconnect, build_request_debug_database,
@@ -428,12 +428,72 @@ fn handle_completion(state: &Arc<Mutex<LspState>>, params: &Value) -> Value {
     let Some(src) = st.db.sources.get(&uri) else {
         return json!([]);
     };
-    let (prefix, recv, is_ns) = word_context_at(src, line, col);
-    let prefix_low = prefix.to_lowercase();
+    let (word_prefix, recv, _is_ns) = word_context_at(src, line, col);
+    let mut prefix = word_prefix;
     let mut items = Vec::new();
 
-    if let Some(r) = recv {
-        if let Some(r_type) = st.db.infer_receiver_type(&uri, line, &r) {
+    // Receiver chain `SpawnedHero.HealthComp.|` / `GetOwner().|` / `EDamageElement::|`.
+    // `word_context_at` only reports the identifier directly left of the operator; the
+    // chain scanner also covers trigger characters typed right before the cursor
+    // (empty prefix) and chained receivers.
+    let chain = src.lines().nth(line as usize).and_then(|line_str| {
+        member_access_chain_at(line_str, col).or_else(|| {
+            // Cursor on a truncated member token (`HealthComp.Ap|` with only `HealthComp.A`
+            // under it): scan from the token start so the operator + receiver are found.
+            let (tok_start, _) = ident_span_at(line_str, col);
+            member_access_chain_at(line_str, tok_start).map(|mut c| {
+                c.has_member_token = true;
+                c.cursor_start = tok_start;
+                c
+            })
+        })
+    });
+    let chain_receivers: Vec<String> = match &chain {
+        Some(c) => c.receivers.clone(),
+        None => recv.iter().cloned().collect(),
+    };
+    if !chain_receivers.is_empty() {
+        // The member token under the cursor is the completion prefix when present.
+        if chain.as_ref().is_some_and(|c| c.has_member_token)
+            && let Some(line_str) = src.lines().nth(line as usize)
+        {
+            let chars: Vec<char> = line_str.chars().collect();
+            let st = chain.as_ref().map(|c| c.cursor_start as usize).unwrap_or(0);
+            let en = (col as usize).min(chars.len());
+            if en > st {
+                prefix = chars[st..en].iter().collect();
+            }
+        }
+        let prefix_low = prefix.to_lowercase();
+        let last = chain_receivers.last().cloned().unwrap_or_default();
+        let head = chain_receivers.first().cloned().unwrap_or_default();
+        // `SpawnedHero.HealthComp.` -> AHeroCharacter -> UHealthComponent.
+        let mut r_type = st.db.infer_receiver_type(&uri, line, &head);
+        for step in &chain_receivers[1..] {
+            r_type = r_type.and_then(|t| {
+                let (props, _) = st.db.members_of_type(&t);
+                props
+                    .into_iter()
+                    .find(|p| &p.name == step)
+                    .map(|p| crate::type_db::normalize_type_name(&p.type_name))
+            });
+        }
+        let r = last;
+        // Enum members: both `EnumName::` and `EnumName.` are accepted in UE AngelScript.
+        if let Some(enum_ty) = st.db.get_type(&r)
+            && enum_ty.kind == TypeKind::Enum
+        {
+            for (ename, _) in &enum_ty.enum_values {
+                if prefix_low.is_empty() || ename.to_lowercase().contains(&prefix_low) {
+                    items.push(json!({
+                        "label": ename,
+                        "kind": 20, // EnumMember
+                        "detail": format!("{}::{}", enum_ty.name, ename),
+                    }));
+                }
+            }
+        }
+        if let Some(r_type) = r_type {
             let (props, meths) = st.db.members_of_type(&r_type);
             for p in props {
                 if prefix_low.is_empty() || p.name.to_lowercase().contains(&prefix_low) {
@@ -456,19 +516,9 @@ fn handle_completion(state: &Arc<Mutex<LspState>>, params: &Value) -> Value {
                 }
             }
         }
-        if is_ns && let Some(ty) = st.db.get_type(&r) {
-            for (ename, _) in &ty.enum_values {
-                if prefix_low.is_empty() || ename.to_lowercase().contains(&prefix_low) {
-                    items.push(json!({
-                        "label": ename,
-                        "kind": 20, // EnumMember
-                        "detail": format!("{}::{}", ty.name, ename)
-                    }));
-                }
-            }
-        }
         return Value::Array(items);
     }
+    let prefix_low = prefix.to_lowercase();
 
     // Scope completions: enclosing class members + types + globals + UE macros
     if let Some(m) = st.db.modules.get(&uri) {

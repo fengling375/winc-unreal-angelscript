@@ -42,7 +42,8 @@ mode code
   /\/\/.*/   comment
   /\/\*/   comment push block-comment
   /@[A-Za-z_][A-Za-z0-9_]*/   decorator
-  /\b(?:UCLASS|USTRUCT|UENUM|UFUNCTION|UPROPERTY|UMETA|UPARAM|UDELEGATE|UPROPERTY_EX)\b/   decorator
+  /\b(?:UCLASS|USTRUCT|UENUM|UFUNCTION|UPROPERTY|UMETA|UPARAM|UDELEGATE|UPROPERTY_EX|UINTERFACE|UENUM_EX)\b/   decorator
+  /\b(?:BlueprintOverride|BlueprintEvent|BlueprintCallable|BlueprintPure|BlueprintImplementableEvent|BlueprintReadOnly|BlueprintReadWrite|BlueprintAssignable|DefaultComponent|Attach|EditAnywhere|EditDefaultsOnly|EditInstanceOnly|VisibleAnywhere)\b/   attribute
   /#[ \t]*(?:if|ifdef|ifndef|elif|else|endif|define|undef|include|pragma)\b.*/   keyword
   /f"/   string push fstring
   /n"/   string push dstring
@@ -52,6 +53,8 @@ mode code
   /\b0[bB][01_]+\b/   number
   /\b[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?[fFdDuUlL]?\b/   number
   /\b(?:U|A|F|E|I|T)[A-Z][A-Za-z0-9_]*\b/   type
+  /\b(?:TArray|TMap|TSet|TSubclassOf|TSoftObjectPtr|TSoftClassPtr|TWeakObjectPtr|TOptional)\b/   type
+  /\b(?:FVector|FVector2D|FVector4|FRotator|FTransform|FQuat|FMatrix|FName|FString|FText|FColor|FLinearColor|FHitResult|FGameplayTag|FGameplayTagContainer|FObjectPtr)\b/   type
   /[A-Za-z_][A-Za-z0-9_]*/   word
   /::/   text
   /\.[A-Za-z_][A-Za-z0-9_]*/   function lead 1 ahead /(?:<[^<>()]*>)?\(/

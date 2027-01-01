@@ -10,5 +10,11 @@
   "menu.explorer": "打开 Unreal AS 符号浏览器",
   "status.connected": "UE-AS: 已连接",
   "status.offline": "UE-AS: 离线索引",
-  "failed": "Unreal AngelScript 插件操作失败"
+  "failed": "Unreal AngelScript 插件操作失败",
+  "status.cache": "UE 离线缓存",
+  "status.cache.none": "UE 离线缓存：未加载",
+  "explorer.cacheState": "UE 离线缓存：{types} 个类型，来自 {file}",
+  "button.reconnect": "重新连接 UE",
+  "button.clearCache": "清空反射缓存",
+  "button.refresh": "刷新"
 }

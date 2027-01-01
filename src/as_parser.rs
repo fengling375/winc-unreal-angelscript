@@ -526,7 +526,17 @@ fn parse_params(slice: &[Tok]) -> Vec<ParsedParam> {
             continue;
         }
         let (type_slice, name) = if decl.len() >= 2 && decl.last().unwrap().kind == TokKind::Ident {
-            (&decl[..decl.len() - 1], decl.last().unwrap().text.clone())
+            // Drop parameter direction modifiers (`out T Name`, `T& out Name`, ...).
+            let mut head_end = decl.len() - 1;
+            while head_end > 1
+                && matches!(
+                    decl[head_end - 1].text.as_str(),
+                    "out" | "in" | "inout" | "const"
+                )
+            {
+                head_end -= 1;
+            }
+            (&decl[..head_end], decl.last().unwrap().text.clone())
         } else {
             (decl, String::new())
         };
@@ -555,6 +565,82 @@ fn join_type_tokens(toks: &[Tok]) -> String {
     out.trim().to_owned()
 }
 
+/// Recognise a `default` / `access` member *declaration* such as
+/// `default UHealthComponent HealthComp;` or `default FOnHealthChanged OnHealthChanged;`.
+///
+/// `default bReplicates = true;` and `access n"Value" = Health;` are initializers, not
+/// members, and return `None` so the caller skips them.
+fn try_parse_default_or_access_decl(
+    tokens: &[Tok],
+    i: usize,
+    body_end: usize,
+    comments: &[(u32, String)],
+    pending_macro: Option<&(String, u32)>,
+) -> Option<(ParsedProperty, usize)> {
+    let mut scan = i;
+    let mut angle = 0i32;
+    while scan < body_end {
+        match tokens[scan].kind {
+            TokKind::Punct('<') => angle += 1,
+            TokKind::Punct('>') if angle > 0 => angle -= 1,
+            TokKind::Punct('(') if angle == 0 => {
+                scan = skip_balanced(tokens, scan, '(', ')');
+                continue;
+            }
+            TokKind::Punct('{') | TokKind::Punct(';') if angle == 0 => break,
+            _ => {}
+        }
+        scan += 1;
+    }
+    let decl = &tokens[i + 1..scan.min(body_end)];
+    if decl.is_empty() {
+        return None;
+    }
+    let eq_pos = decl.iter().position(|t| t.kind == TokKind::Punct('='));
+    let head = match eq_pos {
+        Some(p) => &decl[..p],
+        None => decl,
+    };
+    if head.len() != 2 || head[0].kind != TokKind::Ident || head[1].kind != TokKind::Ident {
+        return None;
+    }
+    let type_name = head[0].text.clone();
+    let name_tok = &head[1];
+    if type_name
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let (macro_spec, macro_line) = match pending_macro {
+        Some((spec, line)) => (Some(spec.clone()), *line),
+        None => (None, tokens[i].span.start.line),
+    };
+    let end_idx = if scan < body_end && tokens[scan].kind == TokKind::Punct('{') {
+        skip_balanced(tokens, scan, '{', '}')
+    } else if scan < body_end && tokens[scan].kind == TokKind::Punct(';') {
+        scan + 1
+    } else {
+        scan
+    };
+    let end_span = tokens[end_idx.saturating_sub(1).min(body_end - 1)].span.end;
+    Some((
+        ParsedProperty {
+            name: name_tok.text.clone(),
+            type_name,
+            macro_spec,
+            doc: find_doc_above(comments, macro_line),
+            span: Span {
+                start: tokens[i].span.start,
+                end: end_span,
+            },
+            name_span: name_tok.span,
+        },
+        end_idx.max(i + 1),
+    ))
+}
+
 fn parse_member_block(
     tokens: &[Tok],
     body_start: usize,
@@ -579,6 +665,21 @@ fn parse_member_block(
                 continue;
             }
             TokKind::Ident if tok.text == "default" || tok.text == "access" => {
+                // Only skip the whole statement when this is actually a `default`/`access`
+                // member initializer (`default bReplicates = true;`). A declaration such as
+                // `default UHealthComponent HealthComp;` is a regular property.
+                if let Some((spec, next_i)) = try_parse_default_or_access_decl(
+                    tokens,
+                    i,
+                    body_end,
+                    comments,
+                    pending_macro.as_ref(),
+                ) {
+                    pending_macro = None;
+                    properties.push(spec);
+                    i = next_i;
+                    continue;
+                }
                 pending_macro = None;
                 while i < body_end && tokens[i].kind != TokKind::Punct(';') {
                     if tokens[i].kind == TokKind::Punct('{') {
@@ -888,6 +989,14 @@ fn parse_scope(
                 if !s.is_empty() {
                     super_type = Some(s);
                 }
+                // Multi-inheritance (`class A : B, C`) keeps only the first base type.
+                while j < end
+                    && !matches!(tokens[j].kind, TokKind::Punct('{') | TokKind::Punct(';'))
+                {
+                    j += 1;
+                }
+            } else {
+                // `class AFoo : namespace::ABar { ... }`
                 while j < end
                     && !matches!(tokens[j].kind, TokKind::Punct('{') | TokKind::Punct(';'))
                 {
@@ -919,7 +1028,12 @@ fn parse_scope(
                         }
                         if tokens[k].kind == TokKind::Ident {
                             enum_values.push((tokens[k].text.clone(), tokens[k].span));
+                            // Skip an explicit value (`Fire = 1`) up to the next enumerator.
                             while k < inner_end && tokens[k].kind != TokKind::Punct(',') {
+                                if tokens[k].kind == TokKind::Punct('{') {
+                                    k = skip_balanced(tokens, k, '{', '}');
+                                    break;
+                                }
                                 k += 1;
                             }
                         }
@@ -1023,6 +1137,159 @@ fn parse_scope(
     }
 }
 
+/// Represents a member-access operator under the cursor: the receiver identifier on
+/// the left and whether it was `::` (`is_ns == true`) or `.`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberAccessOp {
+    Dot,
+    DoubleColon,
+}
+
+/// Receiver chain `r1.r2.r3` (or `r1::r2`) ending at the operator that is directly under
+/// the cursor, e.g. `SpawnedHero.HealthComp.|` -> `["SpawnedHero", "HealthComp"]`.
+/// `a.Get().b.` -> `["a", "b"]` (`()` and its arguments are skipped).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberAccessChain {
+    pub receivers: Vec<String>,
+    pub op: MemberAccessOp,
+    /// Char index where the cursor/token begins (the member name being completed).
+    pub cursor_start: u32,
+    /// True when a member name follows the operator (`HealthComp.Ap|`); false when the
+    /// cursor sits directly after the operator (`HealthComp.|`).
+    pub has_member_token: bool,
+}
+
+/// Range passed to [`member_access_chain_in`]: completion passes the whole operator /
+/// identifier token under the cursor (`col..col`); hover and definition pass the token
+/// span (`start..end`) so the cursor anywhere inside `HealthComp` resolves the same chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessCursor {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl AccessCursor {
+    pub fn at(col: u32) -> Self {
+        Self {
+            start: col,
+            end: col,
+        }
+    }
+    pub fn span(start: u32, end: u32) -> Self {
+        Self { start, end }
+    }
+}
+
+/// Scan backwards for a member-access operator left of the cursor/token span.
+/// See [`member_access_chain_in`].
+pub fn member_access_chain_at(line: &str, col: u32) -> Option<MemberAccessChain> {
+    member_access_chain_in(line, AccessCursor::at(col))
+}
+
+/// Receiver chain ending at the operator before `cursor.start` on `line`, e.g.
+/// `SpawnedHero.HealthComp.|` -> `["SpawnedHero", "HealthComp"]`; `a.Get().b.` -> `["a", "b"]`.
+pub fn member_access_chain_in(line: &str, cursor: AccessCursor) -> Option<MemberAccessChain> {
+    let chars: Vec<char> = line.chars().collect();
+    let start = (cursor.start as usize).min(chars.len());
+    let end = (cursor.end as usize).max(start).min(chars.len());
+    // Trim the token down to its leading identifier: `HealthComp.App` -> `HealthComp`.
+    let mut c = start;
+    let token_end = end;
+    while c < token_end && (chars[c].is_ascii_alphanumeric() || chars[c] == '_') {
+        c += 1;
+    }
+    let mut receivers: Vec<String> = Vec::new();
+    let mut op: Option<MemberAccessOp> = None;
+    let mut pos = c;
+    for _ in 0..8 {
+        let mut prev = pos;
+        while prev > 0 && chars[prev - 1].is_whitespace() {
+            prev -= 1;
+        }
+        let (this_op, r_end_raw) = if prev >= 2 && chars[prev - 1] == ':' && chars[prev - 2] == ':'
+        {
+            (MemberAccessOp::DoubleColon, prev - 2)
+        } else if prev >= 1 && chars[prev - 1] == '.' {
+            (MemberAccessOp::Dot, prev - 1)
+        } else {
+            break;
+        };
+        // Only *immediately adjacent* operators chain: `a.b.c` has no gap between `b` and
+        // the next `.`; text between them (`a.b; x.c` or `a.b x . c`) starts a new chain.
+        if !receivers.is_empty() && (r_end_raw as isize - pos as isize).abs() > 1 {
+            break;
+        }
+        let mut r_end = r_end_raw;
+        while r_end > 0 && chars[r_end - 1].is_whitespace() {
+            r_end -= 1;
+        }
+        // Handle `GetActor().` -> skip over the balanced call argument list.
+        if r_end > 0 && chars[r_end - 1] == ')' {
+            let mut depth = 0i32;
+            let mut j = r_end;
+            while j > 0 {
+                j -= 1;
+                if chars[j] == ')' {
+                    depth += 1;
+                } else if chars[j] == '(' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            r_end = j;
+            while r_end > 0 && chars[r_end - 1].is_whitespace() {
+                r_end -= 1;
+            }
+        }
+        let mut r_start = r_end;
+        while r_start > 0
+            && (chars[r_start - 1].is_ascii_alphanumeric() || chars[r_start - 1] == '_')
+        {
+            r_start -= 1;
+        }
+        let recv: String = chars[r_start..r_end].iter().collect();
+        if recv.is_empty() {
+            break;
+        }
+        if op.is_none() {
+            op = Some(this_op);
+        }
+        receivers.push(recv);
+        pos = r_start;
+    }
+    // `a.b.` scans b first then a -> reverse to source order.
+    receivers.reverse();
+    let has_member_token = start < end;
+    match op {
+        Some(op) if !receivers.is_empty() => Some(MemberAccessChain {
+            receivers,
+            op,
+            cursor_start: start as u32,
+            has_member_token,
+        }),
+        _ => None,
+    }
+}
+
+/// Start/end char columns of the identifier token under `col` on `line` (the token may
+/// be to the left of `col`, e.g. `EDamageElement.Fire|`, or straddle it).
+pub fn ident_span_at(line: &str, col: u32) -> (u32, u32) {
+    let chars: Vec<char> = line.chars().collect();
+    let c = (col as usize).min(chars.len());
+    let mut start = c;
+    while start > 0 && (chars[start - 1].is_ascii_alphanumeric() || chars[start - 1] == '_') {
+        start -= 1;
+    }
+    let mut end = c;
+    while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+        end += 1;
+    }
+    // Cursor right after the identifier (`Fire|`) -> end stays at cursor.
+    (start as u32, end as u32)
+}
+
 /// Find the identifier token under `(line, col)` and optional receiver before `.` or `::`.
 pub fn word_context_at(src: &str, line: u32, col: u32) -> (String, Option<String>, bool) {
     let Some(line_str) = src.lines().nth(line as usize) else {
@@ -1054,16 +1321,21 @@ pub fn word_context_at(src: &str, line: u32, col: u32) -> (String, Option<String
         // Handle `GetActor().` -> strip `(...)`
         if r_end > 0 && chars[r_end - 1] == ')' {
             let mut depth = 0i32;
-            while r_end > 0 {
-                r_end -= 1;
-                if chars[r_end] == ')' {
+            let mut j = r_end;
+            while j > 0 {
+                j -= 1;
+                if chars[j] == ')' {
                     depth += 1;
-                } else if chars[r_end] == '(' {
+                } else if chars[j] == '(' {
                     depth -= 1;
                     if depth == 0 {
                         break;
                     }
                 }
+            }
+            r_end = j;
+            while r_end > 0 && chars[r_end - 1].is_whitespace() {
+                r_end -= 1;
             }
         }
         let mut r_start = r_end;

@@ -799,6 +799,531 @@ fn lsp_offline_session_serves_cached_ue_reflection_without_unreal() {
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
+/// Recursively collect every string value inside a Winc render payload.
+fn collect_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(a) => {
+            for v in a {
+                collect_strings(v, out);
+            }
+        }
+        Value::Object(o) => {
+            for v in o.values() {
+                collect_strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Mock UE 27099 server that pushes `cached_ue_actor_db()` to every connection.
+fn spawn_mock_ue_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut sock) = stream else { break };
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 256];
+            let _ = sock.read(&mut buf);
+            let db_pkt = PacketBuilder::new(MessageType::DebugDatabase)
+                .write_string(&cached_ue_actor_db().to_string())
+                .finish_server_frame();
+            let _ = sock.write_all(&db_pkt);
+            let _ = sock.write_all(
+                &PacketBuilder::new(MessageType::DebugDatabaseFinished).finish_server_frame(),
+            );
+            // Keep the socket open until the client disconnects.
+            while let Ok(n) = sock.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+    });
+    port
+}
+
+#[test]
+fn plugin_host_explorer_reconnect_and_clear_cache_buttons() {
+    let _lock = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = unique_temp_dir("host_reconnect_ws");
+    let cache_dir = unique_temp_dir("host_reconnect_cache");
+    let _env = EnvGuard::set("WINC_UE_AS_CACHE_DIR", cache_dir.to_str().unwrap());
+    std::fs::create_dir_all(ws.join("Script")).unwrap();
+    std::fs::write(
+        ws.join("Script/Hero.as"),
+        "UCLASS()\nclass AReconnectHero : ACharacter\n{\n    UPROPERTY()\n    int32 Score = 0;\n};\n",
+    )
+    .unwrap();
+
+    // 1. Seed a stale workspace cache that must disappear on `clear_cache`.
+    let expected_cache = TypeDatabase::cache_path_for_workspace(Some(ws.as_path())).unwrap();
+    TypeDatabase::save_unreal_database_cache(Some(ws.as_path()), &cached_ue_actor_db()).unwrap();
+    assert!(expected_cache.is_file());
+
+    // 2. Mock UE server — only reachable when the initial probe is pointed elsewhere.
+    let ue_port = spawn_mock_ue_server();
+
+    let mut input = Vec::new();
+    write_frame(
+        &mut input,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "winc/initialize",
+            "params": {
+                "locale": "zh-CN",
+                "workspace": { "path": ws.to_string_lossy() },
+                // Initial probe targets a closed port, so the plugin starts offline + cache.
+                "settings": { "unrealHost": "127.0.0.1", "unrealPort": 1 }
+            }
+        }),
+    )
+    .unwrap();
+    write_frame(
+        &mut input,
+        &json!({"jsonrpc": "2.0", "method": "winc/pageOpened", "params": {"page": "explorer", "tab": 3}}),
+    )
+    .unwrap();
+    // Switch the configured port to the live mock UE and press Reconnect.
+    write_frame(
+        &mut input,
+        &json!({"jsonrpc": "2.0", "method": "winc/settingsChanged",
+                "params": {"unrealHost": "127.0.0.1", "unrealPort": ue_port}}),
+    )
+    .unwrap();
+    write_frame(
+        &mut input,
+        &json!({"jsonrpc": "2.0", "method": "winc/click", "params": {"tab": 3, "id": "reconnect"}}),
+    )
+    .unwrap();
+    write_frame(
+        &mut input,
+        &json!({"jsonrpc": "2.0", "method": "winc/click", "params": {"tab": 3, "id": "clear_cache"}}),
+    )
+    .unwrap();
+    write_frame(
+        &mut input,
+        &json!({"jsonrpc": "2.0", "method": "winc/exit"}),
+    )
+    .unwrap();
+
+    let out_buf = SharedBuf::default();
+    let mut reader = Cursor::new(input);
+    run_plugin_host_with_writer(&mut reader, out_buf.clone()).unwrap();
+    let frames = decode_all_frames(&out_buf);
+
+    let renders: Vec<&Value> = frames
+        .iter()
+        .filter(|f| f["method"] == "winc/render")
+        .collect();
+    assert!(
+        renders.len() >= 3,
+        "expected render frames: {}",
+        renders.len()
+    );
+    let statuses: Vec<&Value> = frames
+        .iter()
+        .filter(|f| f["method"] == "winc/setStatus")
+        .collect();
+    assert!(
+        statuses.len() >= 3,
+        "expected setStatus frames: {}",
+        statuses.len()
+    );
+
+    // Explorer page exposes both buttons (labels in Chinese for locale "zh-CN").
+    let all_strings = |payload: &Value| -> Vec<String> {
+        let mut out = Vec::new();
+        collect_strings(payload, &mut out);
+        out
+    };
+    let first_strings = all_strings(renders.first().unwrap());
+    assert!(
+        first_strings.iter().any(|s| s == "重新连接 UE"),
+        "labels: {first_strings:?}"
+    );
+    assert!(
+        first_strings.iter().any(|s| s == "清空反射缓存"),
+        "labels: {first_strings:?}"
+    );
+    assert!(
+        first_strings.iter().any(|s| s == "刷新"),
+        "labels: {first_strings:?}"
+    );
+    // Cache state shows loaded type count and cache file name in the app locale.
+    assert!(
+        first_strings.iter().any(|s| s.contains("离线缓存")
+            && s.contains(
+                &expected_cache
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            )),
+        "cache state missing file: {first_strings:?}"
+    );
+
+    // After `reconnect` the mock UE types are live in the status bar and explorer.
+    let connected = statuses.iter().any(|s| {
+        s["params"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("已连接"))
+    });
+    assert!(connected, "status: {statuses:?}");
+    let ue_hit = renders
+        .iter()
+        .flat_map(|r| all_strings(r))
+        .any(|s| s.contains("ACachedUeActor") || s.contains("GetCachedPower"));
+    assert!(ue_hit, "explorer should list live UE types after reconnect");
+
+    // After `clear_cache` the stale cache file is gone and the explorer reports no cache.
+    assert!(!expected_cache.is_file(), "cache file should be removed");
+    let last_strings = all_strings(renders.last().unwrap());
+    assert!(
+        last_strings.iter().any(|s| s.contains("离线缓存：未加载")),
+        "cleared state: {last_strings:?}"
+    );
+    assert!(
+        last_strings
+            .iter()
+            .any(|s| s.contains("已加载 0 个 UE 类型") || s.contains("未加载")),
+        "cleared detail: {last_strings:?}"
+    );
+    let last_status = statuses.last().unwrap()["params"]["text"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    assert!(
+        !last_status.contains("离线缓存") || last_status.contains("未加载"),
+        "status after clear: {last_status}"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// Script fixture mirroring the UE-AS sandbox: enum + struct + component + hero.
+const OFFLINE_INFERENCE_SCRIPT: &str = r#"UENUM()
+enum EDamageElement
+{
+    Fire,
+    Ice,
+    Lightning,
+    Physical,
+};
+
+USTRUCT()
+struct FCombatHitInfo
+{
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    float32 RawDamage = 25.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite)
+    EDamageElement Element = EDamageElement.Physical;
+};
+
+UCLASS()
+class UHealthComponent : UActorComponent
+{
+    UPROPERTY(EditAnywhere, BlueprintReadOnly)
+    float32 MaxHealth = 100.0f;
+
+    UFUNCTION(BlueprintCallable)
+    float32 ApplyHit(FCombatHitInfo Hit) { return Hit.RawDamage; }
+};
+
+mixin void ReviveToFull(UHealthComponent Self)
+{
+    Self.ApplyHit(FCombatHitInfo());
+}
+
+UCLASS()
+class AHeroCharacter : ACharacter
+{
+    UPROPERTY(DefaultComponent, Category = "Hero")
+    UHealthComponent HealthComp;
+
+    default UHealthComponent DefaultComp;
+
+    void Tick()
+    {
+        FCombatHitInfo LocalHit;
+        AHeroCharacter SpawnedHero = this;
+        const UHealthComponent& CompRef = HealthComp;
+        auto CastComp = Cast<UHealthComponent>(this);
+        HealthComp.
+        HealthComp.Ap
+        EDamageElement::
+        EDamageElement.
+        EDamageElement.Fi
+        SpawnedHero.
+        SpawnedHero.Ta
+        LocalHit.
+        CompRef.
+        CastComp.
+        DefaultComp.
+    }
+
+    UFUNCTION(BlueprintCallable)
+    void TakeHit(FCombatHitInfo Hit)
+    {
+        if (HealthComp == nullptr)
+        {
+            return;
+        }
+        Hit.
+    }
+};
+"#;
+
+#[test]
+fn lsp_offline_inference_completes_enum_members_fields_and_locals() {
+    let _lock = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cache_dir = unique_temp_dir("infer_cache");
+    let _env = EnvGuard::set("WINC_UE_AS_CACHE_DIR", cache_dir.to_str().unwrap());
+
+    // Closed port: guarantees a pure offline session (no live UE reflection).
+    let closed_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let script = OFFLINE_INFERENCE_SCRIPT;
+    let line_of = |needle: &str| -> u32 {
+        script
+            .lines()
+            .position(|l| l.trim() == needle)
+            .unwrap_or_else(|| panic!("line not found: {needle}")) as u32
+    };
+    let comp_line = line_of("EDamageElement::");
+    let comp_line2 = line_of("EDamageElement.");
+    let hero_comp = line_of("HealthComp.");
+    let hero_comp_p = line_of("HealthComp.Ap");
+    let hero_comp_p2 = line_of("SpawnedHero.");
+    let spawned_prefix_line = line_of("SpawnedHero.Ta");
+    let hero_comp_p3 = line_of("LocalHit.");
+    let hero_comp_p4 = line_of("CompRef.");
+    let hero_comp_p5 = line_of("CastComp.");
+    let hero_comp_p6 = line_of("DefaultComp.");
+    let hit_line = line_of("Hit.");
+    // Definition target line of `Physical` in the enum fixture.
+    let physical_def_line = line_of("Physical,");
+
+    let (mut client_tx, server_rx) = os_pipe_pair();
+    let out_buf = SharedBuf::default();
+    let out_clone = out_buf.clone();
+    let lsp_thread = thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(server_rx);
+        run_lsp_with_writer(&mut reader, out_clone, "127.0.0.1".into(), closed_port).unwrap();
+    });
+    let uri = "file:///Script/OfflineHero.as";
+    write_frame(
+        &mut client_tx,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    )
+    .unwrap();
+    write_frame(
+        &mut client_tx,
+        &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+    )
+    .unwrap();
+    write_frame(
+        &mut client_tx,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "angelscript", "version": 1, "text": script } }
+        }),
+    )
+    .unwrap();
+    for (id, line) in [
+        (10, comp_line),
+        (11, comp_line2),
+        (12, hero_comp),
+        (13, hero_comp_p),
+        (14, hero_comp_p2),
+        (15, hero_comp_p3),
+        (16, hero_comp_p4),
+        (17, hero_comp_p5),
+        (18, hero_comp_p6),
+        (19, hit_line),
+        (22, spawned_prefix_line),
+    ] {
+        let line_text = script.lines().nth(line as usize).unwrap();
+        write_frame(
+            &mut client_tx,
+            &json!({
+                "jsonrpc": "2.0", "id": id, "method": "textDocument/completion",
+                "params": {
+                    "textDocument": { "uri": uri },
+                    "position": { "line": line, "character": line_text.chars().count() }
+                }
+            }),
+        )
+        .unwrap();
+    }
+    // `EDamageElement Element = EDamageElement.Physical;` — hover/definition on `Physical`.
+    let physical_line = script
+        .lines()
+        .position(|l| l.contains("EDamageElement.Physical"))
+        .unwrap() as u32;
+    let physical_col = script
+        .lines()
+        .nth(physical_line as usize)
+        .unwrap()
+        .find("EDamageElement.Physical")
+        .unwrap() as u32
+        + "EDamageElement.".len() as u32
+        + 2;
+    write_frame(
+        &mut client_tx,
+        &json!({"jsonrpc": "2.0", "id": 20, "method": "textDocument/hover",
+                "params": {"textDocument": {"uri": uri}, "position": {"line": physical_line, "character": physical_col}}}),
+    )
+    .unwrap();
+    write_frame(
+        &mut client_tx,
+        &json!({"jsonrpc": "2.0", "id": 21, "method": "textDocument/definition",
+                "params": {"textDocument": {"uri": uri}, "position": {"line": physical_line, "character": physical_col}}}),
+    )
+    .unwrap();
+    write_frame(
+        &mut client_tx,
+        &json!({"jsonrpc": "2.0", "id": 99, "method": "shutdown"}),
+    )
+    .unwrap();
+    write_frame(&mut client_tx, &json!({"jsonrpc": "2.0", "method": "exit"})).unwrap();
+    drop(client_tx);
+    lsp_thread.join().unwrap();
+
+    let frames = decode_all_frames(&out_buf);
+    let labels = |id: i64| -> Vec<String> {
+        frames
+            .iter()
+            .find(|f| f.get("id") == Some(&json!(id)))
+            .unwrap_or_else(|| panic!("no response for id {id}"))["result"]
+            .as_array()
+            .unwrap_or_else(|| panic!("non-array completion for id {id}"))
+            .iter()
+            .filter_map(|i| i["label"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    // Enum members via `::` and `.`
+    let enum_colon = labels(10);
+    let enum_dot = labels(11);
+    for name in ["Fire", "Ice", "Lightning", "Physical"] {
+        assert!(
+            enum_colon.contains(&name.to_owned()),
+            ":: labels: {enum_colon:?}"
+        );
+        assert!(
+            enum_dot.contains(&name.to_owned()),
+            ". labels: {enum_dot:?}"
+        );
+    }
+    // Kind/detail of enum members
+    let item = frames
+        .iter()
+        .find(|f| f.get("id") == Some(&json!(11)))
+        .unwrap()["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["label"] == "Fire")
+        .unwrap()
+        .clone();
+    assert_eq!(item["kind"], 20, "enum member kind");
+    assert_eq!(item["detail"], "EDamageElement::Fire");
+
+    // Class member property `HealthComp.` + mixin method
+    let hero = labels(12);
+    for name in ["MaxHealth", "ApplyHit", "ReviveToFull"] {
+        assert!(
+            hero.contains(&name.to_owned()),
+            "HealthComp labels: {hero:?}"
+        );
+    }
+    // Partial prefix after `.`
+    let hero_p = labels(13);
+    assert_eq!(
+        hero_p,
+        vec!["ApplyHit".to_owned()],
+        "HealthComp.Ap: {hero_p:?}"
+    );
+    // Local `SpawnedHero.` -> AHeroCharacter members
+    let spawned = labels(14);
+    for name in ["HealthComp", "TakeHit"] {
+        assert!(
+            spawned.contains(&name.to_owned()),
+            "SpawnedHero labels: {spawned:?}"
+        );
+    }
+    // Local struct `LocalHit.`
+    let local_hit = labels(15);
+    assert!(
+        local_hit.contains(&"RawDamage".to_owned()),
+        "LocalHit: {local_hit:?}"
+    );
+    // `const T&` local, `auto = Cast<T>` local, `default` member
+    let comp_ref = labels(16);
+    assert!(
+        comp_ref.contains(&"ApplyHit".to_owned()),
+        "CompRef: {comp_ref:?}"
+    );
+    let cast_comp = labels(17);
+    assert!(
+        cast_comp.contains(&"ApplyHit".to_owned()),
+        "CastComp: {cast_comp:?}"
+    );
+    let default_comp = labels(18);
+    assert!(
+        default_comp.contains(&"MaxHealth".to_owned()),
+        "DefaultComp: {default_comp:?}"
+    );
+    // Parameter `Hit.` inside TakeHit
+    let hit = labels(19);
+    assert!(hit.contains(&"RawDamage".to_owned()), "Hit: {hit:?}");
+    // Partial prefix `SpawnedHero.Ta` -> TakeHit (case-insensitive prefix match may also list
+    // inherited `...Location` methods); the hero method must be present.
+    let spawned_p = labels(22);
+    assert!(
+        spawned_p.contains(&"TakeHit".to_owned()),
+        "SpawnedHero.Ta: {spawned_p:?}"
+    );
+
+    // Hover/definition on an enum member accessed via `EDamageElement.Physical`.
+    let hover = frames
+        .iter()
+        .find(|f| f.get("id") == Some(&json!(20)))
+        .unwrap();
+    let md = hover["result"]["contents"]["value"].as_str().unwrap_or("");
+    assert!(md.contains("EDamageElement::Physical"), "hover: {md}");
+    let def = frames
+        .iter()
+        .find(|f| f.get("id") == Some(&json!(21)))
+        .unwrap();
+    assert!(
+        def["result"].is_object(),
+        "definition result: {}",
+        def["result"]
+    );
+    assert!(
+        def["result"]["uri"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("OfflineHero.as"),
+        "definition uri: {}",
+        def["result"]
+    );
+    assert_eq!(
+        def["result"]["range"]["start"]["line"], physical_def_line,
+        "Physical definition line"
+    );
+
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
 /// Minimal cross-thread byte pipe using TCP loopback (stdlib only, zero extra deps).
 fn os_pipe_pair() -> (std::net::TcpStream, std::net::TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
