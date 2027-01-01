@@ -70,7 +70,7 @@ fn install_targets(home: &Path, local_app_data: Option<std::ffi::OsString>) -> (
         let primary = home.join(".local").join("bin").join(&file_name);
         let extra_root = local_app_data
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+            .map(|p| PathBuf::from(p).join("winc-unreal-as"))
             .unwrap_or_else(|| home.join(".winc-unreal-as"));
         let extra = extra_root.join("bin").join(file_name);
         (primary, extra)
