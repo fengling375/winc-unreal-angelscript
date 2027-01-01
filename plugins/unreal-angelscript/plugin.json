@@ -8,13 +8,29 @@
   "version": "0.1.0",
   "winc": ">=0.4.0",
   "description": "%plugin.description%",
-  "categories": ["languages", "debuggers", "snippets"],
+  "categories": [
+    "languages",
+    "debuggers",
+    "snippets"
+  ],
   "permissions": [
     "process",
-    { "kind": "process", "command": "${plugin:dir}/.winc-bin/winc-unreal-as" },
-    { "kind": "process", "command": "${plugin:dir}/.winc-bin/winc-unreal-as.exe" },
-    { "kind": "process", "command": "winc-unreal-as" },
-    { "kind": "file", "scope": "all" },
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/.winc-bin/winc-unreal-as"
+    },
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/.winc-bin/winc-unreal-as.exe"
+    },
+    {
+      "kind": "process",
+      "command": "winc-unreal-as"
+    },
+    {
+      "kind": "file",
+      "scope": "all"
+    },
     "commands"
   ],
   "problemPatterns": {
@@ -34,8 +50,35 @@
       "macos": "${plugin:dir}/.winc-bin/winc-unreal-as",
       "windows": "${plugin:dir}/.winc-bin/winc-unreal-as.exe"
     },
-    "platforms": ["macos", "windows"],
-    "documents": ["angelscript"]
+    "platforms": [
+      "macos",
+      "windows"
+    ],
+    "documents": [
+      "angelscript"
+    ],
+    "binaries": {
+      "macos-arm64": {
+        "url": "https://github.com/fengling375/winc-unreal-angelscript/releases/download/v0.1.0/unreal-angelscript-macos-arm64.zip",
+        "sha256": "c769273b3340e875309df62777dcb39b0ede2b15a943869c53ed2751ada8b06d",
+        "size": 342423
+      },
+      "macos-x64": {
+        "url": "https://github.com/fengling375/winc-unreal-angelscript/releases/download/v0.1.0/unreal-angelscript-macos-x64.zip",
+        "sha256": "cfad15ad4a8b8e5afb68d56b0d6ac4a916315e7f0915b09853d7dd8e6d580a8c",
+        "size": 365070
+      },
+      "windows-arm64": {
+        "url": "https://github.com/fengling375/winc-unreal-angelscript/releases/download/v0.1.0/unreal-angelscript-windows-arm64.zip",
+        "sha256": "feb79ccccc7218fe52869c882e0e046ef44fcf12b02b5ffc9ca3c6f3a4336fb8",
+        "size": 264563
+      },
+      "windows-x64": {
+        "url": "https://github.com/fengling375/winc-unreal-angelscript/releases/download/v0.1.0/unreal-angelscript-windows-x64.zip",
+        "sha256": "9d2c17b261dd2270bed3b86920de7187c8d144b3b7375f857e9ca3a6d77c0ef6",
+        "size": 279094
+      }
+    }
   },
   "contributes": {
     "languages": [
@@ -47,7 +90,9 @@
     "fileIcons": [
       {
         "icon": "icons/angelscript.svg",
-        "extensions": ["as"]
+        "extensions": [
+          "as"
+        ]
       }
     ],
     "snippets": [
@@ -83,10 +128,20 @@
           "--port",
           "${setting:unrealPort}"
         ],
-        "versionArgs": ["--version"],
+        "versionArgs": [
+          "--version"
+        ],
         "rootMarkers": [
-          { "files": ["Script"] },
-          { "files": [".uproject"] }
+          {
+            "files": [
+              "Script"
+            ]
+          },
+          {
+            "files": [
+              ".uproject"
+            ]
+          }
         ]
       }
     ],
@@ -94,7 +149,9 @@
       {
         "type": "angelscript",
         "language": "angelscript",
-        "commands": ["winc-unreal-as dap"],
+        "commands": [
+          "winc-unreal-as dap"
+        ],
         "arguments": {
           "hostname": "${setting:unrealHost}",
           "port": "${setting:unrealPort}"
@@ -115,15 +172,27 @@
         "where": "toolbar",
         "title": "%button.explorer%",
         "icon": "icons/angelscript.svg",
-        "when": { "extensions": ["as"] }
+        "when": {
+          "extensions": [
+            "as"
+          ]
+        }
       }
     ],
     "menus": [
       {
         "command": "page:fengling.unreal-angelscript.explorer",
-        "where": ["file", "tab", "editor"],
+        "where": [
+          "file",
+          "tab",
+          "editor"
+        ],
         "title": "%menu.explorer%",
-        "when": { "extensions": ["as"] }
+        "when": {
+          "extensions": [
+            "as"
+          ]
+        }
       }
     ]
   }
