@@ -7,7 +7,7 @@ written in pure Rust with no external runtime dependencies.
 - **Windows (x64 / arm64)** and **macOS (x64 / arm64)** are supported.
 - Plugin directory: [`plugins/unreal-angelscript`](plugins/unreal-angelscript) (the folder Winc Registry installs).
 - Documentation: [English](plugins/unreal-angelscript/README.md) · [简体中文](plugins/unreal-angelscript/README.zh-CN.md).
-- License: [MIT](LICENSE), © 2027 fengling375.
+- License: [MITNC-1.1 (MIT + No Capture)](LICENSE) (`LicenseRef-MITNC-1.1`), © 2027 fengling375.
 
 ## Repository layout
 

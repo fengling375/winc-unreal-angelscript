@@ -52,4 +52,4 @@ Then in Winc: **Settings → Plugins → Add Plugin → Folder** → select `plu
 
 ## License
 
-[MIT](../../LICENSE) © 2027 fengling375
+[MITNC-1.1 (MIT + No Capture)](LICENSE) (`LicenseRef-MITNC-1.1`) © 2027 fengling375

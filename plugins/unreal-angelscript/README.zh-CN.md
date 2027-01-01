@@ -41,4 +41,4 @@ bash scripts/build-local.sh
 
 ## 许可证
 
-[MIT](../../LICENSE) © 2027 fengling375
+[MITNC-1.1（MIT + No Capture）](LICENSE)（`LicenseRef-MITNC-1.1`）© 2027 fengling375

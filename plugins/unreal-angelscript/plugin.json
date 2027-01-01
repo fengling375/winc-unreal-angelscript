@@ -2,7 +2,7 @@
   "$schema": "https://winc.si/schema/plugin.schema.json",
   "manifestVersion": 1,
   "type": "code",
-  "license": "MIT",
+  "license": "LicenseRef-MITNC-1.1",
   "id": "fengling.unreal-angelscript",
   "name": "%plugin.name%",
   "version": "0.1.0",
