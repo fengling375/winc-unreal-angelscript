@@ -1,0 +1,805 @@
+//! Standard stdio Language Server Protocol (LSP) server for Unreal Engine AngelScript.
+//! Combines offline pure-Rust `.as` workspace indexing with live Unreal Editor TCP 27099 reflection.
+
+use crate::as_parser::{Span, TypeKind, word_context_at};
+use crate::type_db::{TypeDatabase, path_to_uri, uri_to_path};
+use crate::unreal_protocol::{
+    FrameDecoder, MessageType, build_disconnect, build_request_debug_database,
+    parse_debug_database_json, parse_diagnostics,
+};
+use crate::wire::{read_frame, write_frame};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{self, BufReader, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[derive(Clone)]
+struct SharedOut {
+    inner: Arc<Mutex<Box<dyn Write + Send>>>,
+}
+
+impl SharedOut {
+    fn new<W: Write + Send + 'static>(w: W) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Box::new(w))),
+        }
+    }
+
+    fn send(&self, value: &Value) {
+        if let Ok(mut guard) = self.inner.lock() {
+            let _ = write_frame(&mut *guard, value);
+        }
+    }
+}
+
+struct LspState {
+    db: TypeDatabase,
+    unreal_diagnostics: HashMap<String, Vec<Value>>,
+    shutdown_requested: bool,
+}
+
+impl LspState {
+    fn new() -> Self {
+        Self {
+            db: TypeDatabase::new(),
+            unreal_diagnostics: HashMap::new(),
+            shutdown_requested: false,
+        }
+    }
+
+    fn combined_diagnostics(&self, uri: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        if let Some(m) = self.db.modules.get(uri) {
+            for d in &m.diagnostics {
+                out.push(json!({
+                    "range": span_to_lsp(d.span),
+                    "severity": if d.is_error { 1 } else { 2 },
+                    "source": "winc-as",
+                    "message": d.message,
+                }));
+            }
+        }
+        if let Some(ue) = self.unreal_diagnostics.get(uri) {
+            out.extend(ue.iter().cloned());
+        }
+        out
+    }
+}
+
+pub fn run_lsp(host: String, port: u16) -> io::Result<()> {
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let out = SharedOut::new(io::stdout());
+    run_lsp_io(&mut reader, out, host, port)
+}
+
+fn run_lsp_io<R: io::BufRead>(
+    reader: &mut R,
+    out: SharedOut,
+    host: String,
+    port: u16,
+) -> io::Result<()> {
+    let state = Arc::new(Mutex::new(LspState::new()));
+    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    // Background Unreal Editor TCP 27099 sync thread
+    {
+        let state_bg = Arc::clone(&state);
+        let out_bg = out.clone();
+        let stop_bg = Arc::clone(&stop_flag);
+        thread::spawn(move || {
+            unreal_bridge_loop(&host, port, state_bg, out_bg, stop_bg);
+        });
+    }
+
+    while let Some(msg) = read_frame(reader)? {
+        let id = msg.get("id").cloned();
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        match method {
+            "initialize" => {
+                if let Ok(mut st) = state.lock() {
+                    for root in extract_roots(&params) {
+                        st.db.index_workspace(&root);
+                    }
+                }
+                let result = json!({
+                    "capabilities": {
+                        "textDocumentSync": 1,
+                        "completionProvider": {
+                            "triggerCharacters": [".", ":"],
+                            "resolveProvider": false
+                        },
+                        "hoverProvider": true,
+                        "definitionProvider": true,
+                        "referencesProvider": true,
+                        "documentSymbolProvider": true,
+                        "workspaceSymbolProvider": true,
+                        "signatureHelpProvider": {
+                            "triggerCharacters": ["(", ","]
+                        },
+                        "renameProvider": {
+                            "prepareProvider": true
+                        }
+                    },
+                    "serverInfo": {
+                        "name": "winc-unreal-as",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                });
+                if let Some(id) = id {
+                    out.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                }
+            }
+            "initialized" => {}
+            "shutdown" => {
+                if let Ok(mut st) = state.lock() {
+                    st.shutdown_requested = true;
+                }
+                if let Some(id) = id {
+                    out.send(&json!({"jsonrpc": "2.0", "id": id, "result": Value::Null}));
+                }
+            }
+            "exit" => {
+                break;
+            }
+            "textDocument/didOpen" => {
+                if let Some(td) = params.get("textDocument") {
+                    let uri = td.get("uri").and_then(Value::as_str).unwrap_or("");
+                    let text = td.get("text").and_then(Value::as_str).unwrap_or("");
+                    let path = uri_to_path(uri);
+                    let diags = if let Ok(mut st) = state.lock() {
+                        st.db.update_document(uri, &path, text.to_owned());
+                        st.combined_diagnostics(uri)
+                    } else {
+                        Vec::new()
+                    };
+                    publish_diagnostics(&out, uri, diags);
+                }
+            }
+            "textDocument/didChange" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(changes) = params.get("contentChanges").and_then(Value::as_array)
+                    && let Some(last) = changes.last()
+                    && let Some(text) = last.get("text").and_then(Value::as_str)
+                {
+                    let path = uri_to_path(uri);
+                    let diags = if let Ok(mut st) = state.lock() {
+                        st.db.update_document(uri, &path, text.to_owned());
+                        st.combined_diagnostics(uri)
+                    } else {
+                        Vec::new()
+                    };
+                    publish_diagnostics(&out, uri, diags);
+                }
+            }
+            "textDocument/didClose" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if !uri.is_empty() {
+                    publish_diagnostics(&out, uri, Vec::new());
+                }
+            }
+            "textDocument/completion" => {
+                let result = handle_completion(&state, &params);
+                if let Some(id) = id {
+                    out.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                }
+            }
+            "textDocument/hover" => {
+                let result = handle_hover(&state, &params);
+                if let Some(id) = id {
+                    out.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                }
+            }
+            "textDocument/definition" => {
+                let result = handle_definition(&state, &params);
+                if let Some(id) = id {
+                    out.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                }
+            }
+            "textDocument/references" => {
+                let result = handle_references(&state, &params);
+                if let Some(id) = id {
+                    out.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                }
+            }
+            "textDocument/documentSymbol" => {
+                let result = handle_document_symbols(&state, &params);
+                if let Some(id) = id {
+                    out.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                }
+            }
+            "workspace/symbol" => {
+                let result = handle_workspace_symbols(&state, &params);
+                if let Some(id) = id {
+                    out.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                }
+            }
+            "textDocument/signatureHelp" => {
+                let result = handle_signature_help(&state, &params);
+                if let Some(id) = id {
+                    out.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                }
+            }
+            "textDocument/prepareRename" => {
+                let result = handle_prepare_rename(&state, &params);
+                if let Some(id) = id {
+                    out.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                }
+            }
+            "textDocument/rename" => {
+                let result = handle_rename(&state, &params);
+                if let Some(id) = id {
+                    out.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+                }
+            }
+            _ => {
+                if let Some(id) = id {
+                    out.send(&json!({"jsonrpc": "2.0", "id": id, "result": Value::Null}));
+                }
+            }
+        }
+    }
+
+    stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+fn unreal_bridge_loop(
+    host: &str,
+    port: u16,
+    state: Arc<Mutex<LspState>>,
+    out: SharedOut,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let addr = format!("{host}:{port}");
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        match TcpStream::connect_timeout(
+            &addr
+                .parse()
+                .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], port))),
+            Duration::from_secs(2),
+        ) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                if let Ok(mut st) = state.lock() {
+                    st.db.unreal_connected = true;
+                }
+                let _ = stream.write_all(&build_request_debug_database());
+                let mut decoder = FrameDecoder::default();
+                let mut buf = [0u8; 16384];
+
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match io::Read::read(&mut stream, &mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            for msg in decoder.push(&buf[..n]) {
+                                match msg.msg_type() {
+                                    Some(MessageType::DebugDatabase) => {
+                                        if let Some(val) = parse_debug_database_json(&msg)
+                                            && let Ok(mut st) = state.lock()
+                                        {
+                                            st.db.ingest_unreal_database(&val);
+                                        }
+                                    }
+                                    Some(MessageType::Diagnostics) => {
+                                        if let Some(pkt) = parse_diagnostics(&msg) {
+                                            let uri = path_to_uri(&pkt.local_path);
+                                            let ue_diags: Vec<Value> = pkt
+                                                .items
+                                                .into_iter()
+                                                .map(|d| {
+                                                    let line0 = d.line.saturating_sub(1);
+                                                    let sev = if d.is_info {
+                                                        3
+                                                    } else if d.is_error {
+                                                        1
+                                                    } else {
+                                                        2
+                                                    };
+                                                    json!({
+                                                        "range": {
+                                                            "start": {"line": line0, "character": d.column},
+                                                            "end": {"line": line0, "character": d.column.saturating_add(100)}
+                                                        },
+                                                        "severity": sev,
+                                                        "source": "unreal-as",
+                                                        "message": d.message
+                                                    })
+                                                })
+                                                .collect();
+                                            let merged = if let Ok(mut st) = state.lock() {
+                                                st.unreal_diagnostics.insert(uri.clone(), ue_diags);
+                                                st.combined_diagnostics(&uri)
+                                            } else {
+                                                Vec::new()
+                                            };
+                                            publish_diagnostics(&out, &uri, merged);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = stream.write_all(&build_disconnect());
+                if let Ok(mut st) = state.lock() {
+                    st.db.unreal_connected = false;
+                }
+            }
+            Err(_) => {
+                for _ in 0..10 {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+    }
+}
+
+fn publish_diagnostics(out: &SharedOut, uri: &str, diags: Vec<Value>) {
+    out.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/publishDiagnostics",
+        "params": {
+            "uri": uri,
+            "diagnostics": diags
+        }
+    }));
+}
+
+fn extract_roots(params: &Value) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array) {
+        for f in folders {
+            if let Some(uri) = f.get("uri").and_then(Value::as_str) {
+                roots.push(PathBuf::from(uri_to_path(uri)));
+            }
+        }
+    }
+    if roots.is_empty() {
+        if let Some(uri) = params.get("rootUri").and_then(Value::as_str) {
+            roots.push(PathBuf::from(uri_to_path(uri)));
+        } else if let Some(path) = params.get("rootPath").and_then(Value::as_str) {
+            roots.push(PathBuf::from(path));
+        }
+    }
+    roots
+}
+
+fn pos_from_params(params: &Value) -> Option<(String, u32, u32)> {
+    let uri = params.pointer("/textDocument/uri")?.as_str()?.to_owned();
+    let line = params.pointer("/position/line")?.as_u64()? as u32;
+    let col = params.pointer("/position/character")?.as_u64()? as u32;
+    Some((uri, line, col))
+}
+
+fn handle_completion(state: &Arc<Mutex<LspState>>, params: &Value) -> Value {
+    let Some((uri, line, col)) = pos_from_params(params) else {
+        return json!([]);
+    };
+    let Ok(st) = state.lock() else {
+        return json!([]);
+    };
+    let Some(src) = st.db.sources.get(&uri) else {
+        return json!([]);
+    };
+    let (prefix, recv, is_ns) = word_context_at(src, line, col);
+    let prefix_low = prefix.to_lowercase();
+    let mut items = Vec::new();
+
+    if let Some(r) = recv {
+        if let Some(r_type) = st.db.infer_receiver_type(&uri, line, &r) {
+            let (props, meths) = st.db.members_of_type(&r_type);
+            for p in props {
+                if prefix_low.is_empty() || p.name.to_lowercase().contains(&prefix_low) {
+                    items.push(json!({
+                        "label": p.name,
+                        "kind": 10, // Property
+                        "detail": p.type_name,
+                        "documentation": p.doc.unwrap_or_default()
+                    }));
+                }
+            }
+            for m in meths {
+                if prefix_low.is_empty() || m.name.to_lowercase().contains(&prefix_low) {
+                    items.push(json!({
+                        "label": m.name,
+                        "kind": 2, // Method
+                        "detail": m.signature(),
+                        "documentation": m.doc.unwrap_or_default()
+                    }));
+                }
+            }
+        }
+        if is_ns && let Some(ty) = st.db.get_type(&r) {
+            for (ename, _) in &ty.enum_values {
+                if prefix_low.is_empty() || ename.to_lowercase().contains(&prefix_low) {
+                    items.push(json!({
+                        "label": ename,
+                        "kind": 20, // EnumMember
+                        "detail": format!("{}::{}", ty.name, ename)
+                    }));
+                }
+            }
+        }
+        return Value::Array(items);
+    }
+
+    // Scope completions: enclosing class members + types + globals + UE macros
+    if let Some(m) = st.db.modules.get(&uri) {
+        for ty in &m.types {
+            if line >= ty.span.start.line && line <= ty.span.end.line {
+                let (props, meths) = st.db.members_of_type(&ty.name);
+                for p in props {
+                    if prefix_low.is_empty() || p.name.to_lowercase().contains(&prefix_low) {
+                        items.push(json!({
+                            "label": p.name,
+                            "kind": 5, // Field
+                            "detail": p.type_name
+                        }));
+                    }
+                }
+                for f in meths {
+                    if prefix_low.is_empty() || f.name.to_lowercase().contains(&prefix_low) {
+                        items.push(json!({
+                            "label": f.name,
+                            "kind": 2, // Method
+                            "detail": f.signature()
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    for hit in st.db.search_symbols(&prefix, 150) {
+        let kind = match hit.kind_label {
+            "class" => 7,
+            "struct" => 22,
+            "enum" => 13,
+            "interface" => 8,
+            "namespace" => 9,
+            "method" | "mixin" | "function" => 3,
+            _ => 6,
+        };
+        items.push(json!({
+            "label": hit.name,
+            "kind": kind,
+            "detail": hit.detail
+        }));
+    }
+
+    for kw in [
+        "UCLASS()",
+        "USTRUCT()",
+        "UENUM()",
+        "UFUNCTION(BlueprintOverride)",
+        "UFUNCTION(BlueprintCallable)",
+        "UPROPERTY(EditAnywhere, BlueprintReadWrite)",
+        "default",
+        "mixin",
+        "event",
+        "import",
+    ] {
+        if prefix_low.is_empty() || kw.to_lowercase().contains(&prefix_low) {
+            items.push(json!({
+                "label": kw,
+                "kind": 14 // Keyword
+            }));
+        }
+    }
+
+    Value::Array(items)
+}
+
+fn handle_hover(state: &Arc<Mutex<LspState>>, params: &Value) -> Value {
+    let Some((uri, line, col)) = pos_from_params(params) else {
+        return Value::Null;
+    };
+    let Ok(st) = state.lock() else {
+        return Value::Null;
+    };
+    match st.db.hover_markdown(&uri, line, col) {
+        Some(md) => json!({
+            "contents": {
+                "kind": "markdown",
+                "value": md
+            }
+        }),
+        None => Value::Null,
+    }
+}
+
+fn handle_definition(state: &Arc<Mutex<LspState>>, params: &Value) -> Value {
+    let Some((uri, line, col)) = pos_from_params(params) else {
+        return Value::Null;
+    };
+    let Ok(st) = state.lock() else {
+        return Value::Null;
+    };
+    match st.db.find_definition(&uri, line, col) {
+        Some(loc) => json!({
+            "uri": loc.uri,
+            "range": span_to_lsp(loc.span)
+        }),
+        None => Value::Null,
+    }
+}
+
+fn handle_references(state: &Arc<Mutex<LspState>>, params: &Value) -> Value {
+    let Some((uri, line, col)) = pos_from_params(params) else {
+        return json!([]);
+    };
+    let Ok(st) = state.lock() else {
+        return json!([]);
+    };
+    let Some(src) = st.db.sources.get(&uri) else {
+        return json!([]);
+    };
+    let (word, _, _) = word_context_at(src, line, col);
+    let locs: Vec<Value> = st
+        .db
+        .find_references(&word)
+        .into_iter()
+        .map(|l| json!({"uri": l.uri, "range": span_to_lsp(l.span)}))
+        .collect();
+    Value::Array(locs)
+}
+
+fn handle_document_symbols(state: &Arc<Mutex<LspState>>, params: &Value) -> Value {
+    let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) else {
+        return json!([]);
+    };
+    let Ok(st) = state.lock() else {
+        return json!([]);
+    };
+    let Some(m) = st.db.modules.get(uri) else {
+        return json!([]);
+    };
+    let mut syms = Vec::new();
+    for ty in &m.types {
+        let mut children = Vec::new();
+        for p in &ty.properties {
+            children.push(json!({
+                "name": p.name,
+                "detail": p.type_name,
+                "kind": 7, // Property
+                "range": span_to_lsp(p.span),
+                "selectionRange": span_to_lsp(p.name_span)
+            }));
+        }
+        for f in &ty.methods {
+            children.push(json!({
+                "name": f.name,
+                "detail": f.return_type,
+                "kind": 6, // Method
+                "range": span_to_lsp(f.span),
+                "selectionRange": span_to_lsp(f.name_span)
+            }));
+        }
+        for (ev, sp) in &ty.enum_values {
+            children.push(json!({
+                "name": ev,
+                "kind": 22, // EnumMember
+                "range": span_to_lsp(*sp),
+                "selectionRange": span_to_lsp(*sp)
+            }));
+        }
+        let kind = match ty.kind {
+            TypeKind::Class => 5,
+            TypeKind::Struct => 23,
+            TypeKind::Enum => 10,
+            TypeKind::Interface => 11,
+            TypeKind::Namespace => 3,
+        };
+        syms.push(json!({
+            "name": ty.name,
+            "detail": ty.super_type.clone().unwrap_or_default(),
+            "kind": kind,
+            "range": span_to_lsp(ty.span),
+            "selectionRange": span_to_lsp(ty.name_span),
+            "children": children
+        }));
+    }
+    for f in &m.functions {
+        syms.push(json!({
+            "name": f.name,
+            "detail": f.return_type,
+            "kind": 12, // Function
+            "range": span_to_lsp(f.span),
+            "selectionRange": span_to_lsp(f.name_span)
+        }));
+    }
+    Value::Array(syms)
+}
+
+fn handle_workspace_symbols(state: &Arc<Mutex<LspState>>, params: &Value) -> Value {
+    let query = params.get("query").and_then(Value::as_str).unwrap_or("");
+    let Ok(st) = state.lock() else {
+        return json!([]);
+    };
+    let hits: Vec<Value> = st
+        .db
+        .search_symbols(query, 100)
+        .into_iter()
+        .filter_map(|h| {
+            let loc = h.location?;
+            Some(json!({
+                "name": h.name,
+                "containerName": h.container.unwrap_or_default(),
+                "kind": match h.kind_label {
+                    "class" => 5,
+                    "struct" => 23,
+                    "enum" => 10,
+                    "method" => 6,
+                    _ => 12
+                },
+                "location": {
+                    "uri": loc.uri,
+                    "range": span_to_lsp(loc.span)
+                }
+            }))
+        })
+        .collect();
+    Value::Array(hits)
+}
+
+fn handle_signature_help(state: &Arc<Mutex<LspState>>, params: &Value) -> Value {
+    let Some((uri, line, col)) = pos_from_params(params) else {
+        return Value::Null;
+    };
+    let Ok(st) = state.lock() else {
+        return Value::Null;
+    };
+    let Some(src) = st.db.sources.get(&uri) else {
+        return Value::Null;
+    };
+    let Some(line_str) = src.lines().nth(line as usize) else {
+        return Value::Null;
+    };
+    let chars: Vec<char> = line_str.chars().collect();
+    let limit = (col as usize).min(chars.len());
+    let mut depth = 0i32;
+    let mut commas = 0u32;
+    let mut open_idx = None;
+    for idx in (0..limit).rev() {
+        match chars[idx] {
+            ')' => depth += 1,
+            '(' => {
+                if depth == 0 {
+                    open_idx = Some(idx);
+                    break;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => commas += 1,
+            _ => {}
+        }
+    }
+    let Some(oi) = open_idx else {
+        return Value::Null;
+    };
+    let (fname, recv, _) = word_context_at(src, line, oi as u32);
+    if fname.is_empty() {
+        return Value::Null;
+    }
+
+    let method = recv
+        .and_then(|r| st.db.infer_receiver_type(&uri, line, &r))
+        .and_then(|ty| {
+            st.db
+                .members_of_type(&ty)
+                .1
+                .into_iter()
+                .find(|m| m.name == fname)
+        })
+        .or_else(|| st.db.global_functions.get(&fname).cloned());
+
+    let Some(m) = method else {
+        return Value::Null;
+    };
+    let param_infos: Vec<Value> = m
+        .params
+        .iter()
+        .map(|p| json!({"label": format!("{} {}", p.type_name, p.name).trim().to_owned()}))
+        .collect();
+    json!({
+        "signatures": [{
+            "label": m.signature(),
+            "documentation": m.doc.unwrap_or_default(),
+            "parameters": param_infos
+        }],
+        "activeSignature": 0,
+        "activeParameter": commas
+    })
+}
+
+fn handle_prepare_rename(state: &Arc<Mutex<LspState>>, params: &Value) -> Value {
+    let Some((uri, line, col)) = pos_from_params(params) else {
+        return Value::Null;
+    };
+    let Ok(st) = state.lock() else {
+        return Value::Null;
+    };
+    let Some(m) = st.db.modules.get(&uri) else {
+        return Value::Null;
+    };
+    for occ in &m.identifiers {
+        if occ.span.start.line == line && col >= occ.span.start.col && col <= occ.span.end.col {
+            return json!({
+                "range": span_to_lsp(occ.span),
+                "placeholder": occ.text
+            });
+        }
+    }
+    Value::Null
+}
+
+fn handle_rename(state: &Arc<Mutex<LspState>>, params: &Value) -> Value {
+    let Some((uri, line, col)) = pos_from_params(params) else {
+        return Value::Null;
+    };
+    let Some(new_name) = params.get("newName").and_then(Value::as_str) else {
+        return Value::Null;
+    };
+    let Ok(st) = state.lock() else {
+        return Value::Null;
+    };
+    let Some(src) = st.db.sources.get(&uri) else {
+        return Value::Null;
+    };
+    let (word, _, _) = word_context_at(src, line, col);
+    if word.is_empty() {
+        return Value::Null;
+    }
+    let mut changes: HashMap<String, Vec<Value>> = HashMap::new();
+    for loc in st.db.find_references(&word) {
+        changes.entry(loc.uri).or_default().push(json!({
+            "range": span_to_lsp(loc.span),
+            "newText": new_name
+        }));
+    }
+    json!({ "changes": changes })
+}
+
+fn span_to_lsp(span: Span) -> Value {
+    json!({
+        "start": {"line": span.start.line, "character": span.start.col},
+        "end": {"line": span.end.line, "character": span.end.col}
+    })
+}
+
+/// Public helper for integration tests using in-memory streams.
+#[allow(dead_code)]
+pub fn run_lsp_with_writer<R: io::BufRead, W: Write + Send + 'static>(
+    reader: &mut R,
+    writer: W,
+    host: String,
+    port: u16,
+) -> io::Result<()> {
+    run_lsp_io(reader, SharedOut::new(writer), host, port)
+}

@@ -1,0 +1,85 @@
+# Unreal Engine AngelScript
+language angelscript
+name Unreal AngelScript
+extensions as
+comment line "//"
+comment block "/*" "*/"
+indent-after "{(["
+indent-unit "    "
+string-prefixes f n
+
+keywords keyword
+  class struct enum interface namespace mixin shared abstract final
+  import from typedef funcdef using
+  public protected private access
+  const override property default event local
+  if else switch case for while do break continue return
+  in out inout ref auto cast is
+  and or xor not
+  try catch throw
+
+keywords type
+  void bool
+  int int8 int16 int32 int64
+  uint uint8 uint16 uint32 uint64
+  float float32 float64 double
+  FString FName FText FVector FVector2D FVector4 FRotator FTransform FQuat FMatrix
+  FColor FLinearColor FHitResult FGameplayTag FGameplayTagContainer FObjectPtr
+  TArray TMap TSet TSubclassOf TSoftObjectPtr TSoftClassPtr TWeakObjectPtr TOptional
+  UObject AActor APawn ACharacter APlayerController AGameModeBase AGameStateBase
+  UActorComponent USceneComponent UPrimitiveComponent UStaticMeshComponent USkeletalMeshComponent
+  UWorld UClass UScriptStruct UFunction UUserWidget
+
+keywords builtin
+  true false nullptr null this super Super
+
+role word after class struct enum interface namespace -> type
+role word after mixin -> function
+role word before ( -> function
+
+mode code
+  /[ \t]+/   skip
+  /\/\/.*/   comment
+  /\/\*/   comment push block-comment
+  /@[A-Za-z_][A-Za-z0-9_]*/   decorator
+  /\b(?:UCLASS|USTRUCT|UENUM|UFUNCTION|UPROPERTY|UMETA|UPARAM|UDELEGATE|UPROPERTY_EX)\b/   decorator
+  /#[ \t]*(?:if|ifdef|ifndef|elif|else|endif|define|undef|include|pragma)\b.*/   keyword
+  /f"/   string push fstring
+  /n"/   string push dstring
+  /"/   string push dstring
+  /'/   string push sstring
+  /\b0[xX][0-9a-fA-F_]+\b/   number
+  /\b0[bB][01_]+\b/   number
+  /\b[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?[fFdDuUlL]?\b/   number
+  /\b(?:U|A|F|E|I|T)[A-Z][A-Za-z0-9_]*\b/   type
+  /[A-Za-z_][A-Za-z0-9_]*/   word
+  /::/   text
+  /\.[A-Za-z_][A-Za-z0-9_]*/   function lead 1 ahead /(?:<[^<>()]*>)?\(/
+  /\.[A-Za-z_][A-Za-z0-9_]*/   property lead 1
+
+mode block-comment kind comment
+  /\*\//   comment pop
+  /[^*]+/   comment
+  /\*/   comment
+
+mode dstring kind string
+  /\\./   string
+  /"/   string pop
+  /[^"\\]+/   string
+
+mode sstring kind string
+  /\\./   string
+  /'/   string pop
+  /[^'\\]+/   string
+
+mode fstring kind string
+  /\\./   string
+  /\{\{/   string
+  /\}\}/   string
+  /\{/   interpolation push fhole
+  /"/   string pop
+  /[^"\\{}]+/   string
+
+mode fhole base code
+  /\{/   text open
+  /\}/   interpolation close

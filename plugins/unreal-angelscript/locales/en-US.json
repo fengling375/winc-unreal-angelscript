@@ -1,0 +1,14 @@
+{
+  "plugin.name": "Unreal AngelScript",
+  "plugin.description": "Pure-Rust Unreal Engine AngelScript support: syntax highlighting, built-in LSP & DAP debugger over port 27099, UE connection status, and native API explorer.",
+  "setting.unrealHost.title": "Unreal Editor Host",
+  "setting.unrealHost.description": "Hostname or IP address of the running Unreal Engine AngelScript server.",
+  "setting.unrealPort.title": "Unreal Editor Port",
+  "setting.unrealPort.description": "TCP port of the Unreal Engine AngelScript debug & reflection server (default 27099).",
+  "page.explorer": "Unreal AS Explorer",
+  "button.explorer": "Unreal AS Explorer",
+  "menu.explorer": "Open Unreal AS Explorer",
+  "status.connected": "UE-AS: Connected",
+  "status.offline": "UE-AS: Offline",
+  "failed": "Unreal AngelScript plugin operation failed"
+}

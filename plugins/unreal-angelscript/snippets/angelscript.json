@@ -1,0 +1,157 @@
+{
+  "UCLASS Actor": {
+    "prefix": ["uactor", "actor"],
+    "body": [
+      "UCLASS()",
+      "class A${1:MyActor} : AActor",
+      "{",
+      "\tUPROPERTY(DefaultComponent, RootComponent)",
+      "\tUSceneComponent Root;",
+      "",
+      "\tUFUNCTION(BlueprintOverride)",
+      "\tvoid BeginPlay()",
+      "\t{",
+      "\t\t$0",
+      "\t}",
+      "};"
+    ],
+    "description": "Unreal AngelScript Actor class with RootComponent and BeginPlay"
+  },
+  "UCLASS ActorComponent": {
+    "prefix": ["ucomp", "component"],
+    "body": [
+      "UCLASS()",
+      "class U${1:MyComponent} : UActorComponent",
+      "{",
+      "\tUFUNCTION(BlueprintOverride)",
+      "\tvoid BeginPlay()",
+      "\t{",
+      "\t\t$0",
+      "\t}",
+      "};"
+    ],
+    "description": "Unreal AngelScript ActorComponent class"
+  },
+  "UCLASS Object": {
+    "prefix": ["uclass"],
+    "body": [
+      "UCLASS(${1})",
+      "class U${2:MyObject} : ${3:UObject}",
+      "{",
+      "\t$0",
+      "};"
+    ],
+    "description": "Unreal AngelScript UCLASS declaration"
+  },
+  "USTRUCT": {
+    "prefix": ["ustruct"],
+    "body": [
+      "USTRUCT(${1})",
+      "struct F${2:MyStruct}",
+      "{",
+      "\tUPROPERTY(${3:EditAnywhere, BlueprintReadWrite})",
+      "\t${4:int32} ${5:Value} = ${6:0};$0",
+      "};"
+    ],
+    "description": "Unreal AngelScript USTRUCT declaration"
+  },
+  "UENUM": {
+    "prefix": ["uenum"],
+    "body": [
+      "UENUM()",
+      "enum E${1:MyEnum}",
+      "{",
+      "\t${2:None},",
+      "\t${3:Active}$0",
+      "};"
+    ],
+    "description": "Unreal AngelScript UENUM declaration"
+  },
+  "UPROPERTY": {
+    "prefix": ["uprop", "uproperty"],
+    "body": [
+      "UPROPERTY(${1:EditAnywhere, BlueprintReadWrite})",
+      "${2:float} ${3:Value} = ${4:0.0f};$0"
+    ],
+    "description": "Unreal AngelScript UPROPERTY field"
+  },
+  "UPROPERTY DefaultComponent": {
+    "prefix": ["udefcomp"],
+    "body": [
+      "UPROPERTY(DefaultComponent${1:, Attach = Root})",
+      "${2:UStaticMeshComponent} ${3:Mesh};$0"
+    ],
+    "description": "Default subobject component property"
+  },
+  "UFUNCTION": {
+    "prefix": ["ufunc", "ufunction"],
+    "body": [
+      "UFUNCTION(${1:BlueprintCallable})",
+      "${2:void} ${3:DoWork}(${4})",
+      "{",
+      "\t$0",
+      "}"
+    ],
+    "description": "Unreal AngelScript UFUNCTION method"
+  },
+  "UFUNCTION BlueprintOverride": {
+    "prefix": ["uoverride", "bpo"],
+    "body": [
+      "UFUNCTION(BlueprintOverride)",
+      "${1:void} ${2:Tick}(${3:float DeltaSeconds})",
+      "{",
+      "\t$0",
+      "}"
+    ],
+    "description": "Override a BlueprintEvent function"
+  },
+  "UFUNCTION BlueprintEvent": {
+    "prefix": ["ubpevent"],
+    "body": [
+      "UFUNCTION(BlueprintEvent)",
+      "${1:void} ${2:OnTriggered}(${3})",
+      "{",
+      "\t$0",
+      "}"
+    ],
+    "description": "Declare a BlueprintEvent method"
+  },
+  "Event Delegate": {
+    "prefix": ["event"],
+    "body": [
+      "event void F${1:OnSomethingChanged}(${2:int32 NewValue});$0"
+    ],
+    "description": "Unreal AngelScript dynamic multicast event"
+  },
+  "Mixin Function": {
+    "prefix": ["mixin"],
+    "body": [
+      "mixin ${1:void} ${2:HelperName}(${3:AActor} Target${4})",
+      "{",
+      "\t$0",
+      "}"
+    ],
+    "description": "Unreal AngelScript mixin extension method"
+  },
+  "Default Property Assignment": {
+    "prefix": ["default"],
+    "body": [
+      "default ${1:bReplicates} = ${2:true};$0"
+    ],
+    "description": "Class default property statement"
+  },
+  "Log Message": {
+    "prefix": ["log", "aslog"],
+    "body": [
+      "Log(f\"${1:Message}: {${2:Value}}\");$0"
+    ],
+    "description": "Log formatted string"
+  },
+  "Print Screen": {
+    "prefix": ["print", "asprint"],
+    "body": [
+      "Print(f\"${1:Debug}: {${2:Value}}\", Duration = ${3:2.0f});$0"
+    ],
+    "description": "Print formatted debug message to screen"
+  }
+}

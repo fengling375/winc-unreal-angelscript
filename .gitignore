@@ -1,0 +1,4 @@
+/target/
+plugins/unreal-angelscript/.winc-bin/
+.DS_Store
+*.log

@@ -1,0 +1,133 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "code",
+  "license": "MIT",
+  "id": "fengling.unreal-angelscript",
+  "name": "%plugin.name%",
+  "version": "0.1.0",
+  "winc": ">=0.4.0",
+  "description": "%plugin.description%",
+  "categories": ["languages", "debuggers", "snippets"],
+  "permissions": [
+    "process",
+    { "kind": "process", "command": "${plugin:dir}/.winc-bin/winc-unreal-as" },
+    { "kind": "process", "command": "${plugin:dir}/.winc-bin/winc-unreal-as.exe" },
+    { "kind": "process", "command": "winc-unreal-as" },
+    { "kind": "file", "scope": "all" },
+    "commands"
+  ],
+  "problemPatterns": {
+    "angelscript": [
+      {
+        "regexp": "^(.+?\\.as)\\s*\\((\\d+),\\s*(\\d+)\\)\\s*:\\s*(ERR|WARN|INFO)\\s*:\\s*(.*)$",
+        "file": 1,
+        "line": 2,
+        "column": 3,
+        "severity": 4,
+        "message": 5
+      }
+    ]
+  },
+  "main": {
+    "command": {
+      "macos": "${plugin:dir}/.winc-bin/winc-unreal-as",
+      "linux": "${plugin:dir}/.winc-bin/winc-unreal-as",
+      "windows": "${plugin:dir}/.winc-bin/winc-unreal-as.exe"
+    },
+    "platforms": ["macos", "linux", "windows"],
+    "documents": ["angelscript"]
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "angelscript",
+        "grammar": "syntax/angelscript.syntax"
+      }
+    ],
+    "fileIcons": [
+      {
+        "icon": "icons/angelscript.svg",
+        "extensions": ["as"]
+      }
+    ],
+    "snippets": [
+      {
+        "language": "angelscript",
+        "path": "snippets/angelscript.json"
+      }
+    ],
+    "settings": [
+      {
+        "key": "unrealHost",
+        "title": "%setting.unrealHost.title%",
+        "description": "%setting.unrealHost.description%",
+        "type": "string",
+        "default": "127.0.0.1"
+      },
+      {
+        "key": "unrealPort",
+        "title": "%setting.unrealPort.title%",
+        "description": "%setting.unrealPort.description%",
+        "type": "number",
+        "default": 27099
+      }
+    ],
+    "languageServers": [
+      {
+        "language": "angelscript",
+        "command": "winc-unreal-as",
+        "args": [
+          "lsp",
+          "--host",
+          "${setting:unrealHost}",
+          "--port",
+          "${setting:unrealPort}"
+        ],
+        "versionArgs": ["--version"],
+        "localBin": ["~/.winc-unreal-as/bin"],
+        "rootMarkers": [
+          { "files": ["Script"] },
+          { "files": [".uproject"] }
+        ]
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "angelscript",
+        "language": "angelscript",
+        "commands": ["winc-unreal-as dap"],
+        "localBin": ["~/.winc-unreal-as/bin"],
+        "arguments": {
+          "hostname": "${setting:unrealHost}",
+          "port": "${setting:unrealPort}"
+        }
+      }
+    ],
+    "pages": [
+      {
+        "id": "explorer",
+        "title": "%page.explorer%",
+        "where": "panel",
+        "icon": "icons/angelscript.svg"
+      }
+    ],
+    "buttons": [
+      {
+        "command": "page:fengling.unreal-angelscript.explorer",
+        "where": "toolbar",
+        "title": "%button.explorer%",
+        "icon": "icons/angelscript.svg",
+        "when": { "extensions": ["as"] }
+      }
+    ],
+    "menus": [
+      {
+        "command": "page:fengling.unreal-angelscript.explorer",
+        "where": ["file", "tab", "editor"],
+        "title": "%menu.explorer%",
+        "when": { "extensions": ["as"] }
+      }
+    ]
+  }
+}
