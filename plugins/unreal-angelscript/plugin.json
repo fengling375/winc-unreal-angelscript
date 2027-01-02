@@ -59,24 +59,24 @@
     ],
     "binaries": {
       "macos-arm64": {
-        "url": "https://github.com/fengling375/winc-unreal-angelscript/releases/download/v0.1.0/unreal-angelscript-macos-arm64.zip",
-        "sha256": "c769273b3340e875309df62777dcb39b0ede2b15a943869c53ed2751ada8b06d",
-        "size": 342423
+        "url": "https://github.com/fengling375/winc-unreal-angelscript/releases/download/v0.1.1/unreal-angelscript-macos-arm64.zip",
+        "sha256": "4a75313dc6352778abd69a6b570c1110d2dca8fcf542539eca93ff9c41bf60cb",
+        "size": 366921
       },
       "macos-x64": {
-        "url": "https://github.com/fengling375/winc-unreal-angelscript/releases/download/v0.1.0/unreal-angelscript-macos-x64.zip",
-        "sha256": "cfad15ad4a8b8e5afb68d56b0d6ac4a916315e7f0915b09853d7dd8e6d580a8c",
-        "size": 365070
+        "url": "https://github.com/fengling375/winc-unreal-angelscript/releases/download/v0.1.1/unreal-angelscript-macos-x64.zip",
+        "sha256": "6af48ba67e55c217742ddd131fc88b9eb66be9234b5b5386407af1df9666baf2",
+        "size": 391189
       },
       "windows-arm64": {
-        "url": "https://github.com/fengling375/winc-unreal-angelscript/releases/download/v0.1.0/unreal-angelscript-windows-arm64.zip",
-        "sha256": "feb79ccccc7218fe52869c882e0e046ef44fcf12b02b5ffc9ca3c6f3a4336fb8",
-        "size": 264563
+        "url": "https://github.com/fengling375/winc-unreal-angelscript/releases/download/v0.1.1/unreal-angelscript-windows-arm64.zip",
+        "sha256": "fb4d4be9916a20484f0e8ccaf908e91cac2a86c0c8bd55008f80bff6267650f7",
+        "size": 287931
       },
       "windows-x64": {
-        "url": "https://github.com/fengling375/winc-unreal-angelscript/releases/download/v0.1.0/unreal-angelscript-windows-x64.zip",
-        "sha256": "9d2c17b261dd2270bed3b86920de7187c8d144b3b7375f857e9ca3a6d77c0ef6",
-        "size": 279094
+        "url": "https://github.com/fengling375/winc-unreal-angelscript/releases/download/v0.1.1/unreal-angelscript-windows-x64.zip",
+        "sha256": "2f43f281f7dbb3ebc5087d229ba6e1c53ef4c5bdb9a37d32e9d239e1412c65f5",
+        "size": 304059
       }
     }
   },
