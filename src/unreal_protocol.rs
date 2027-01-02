@@ -203,6 +203,15 @@ impl<'a> PayloadReader<'a> {
         Some(v)
     }
 
+    pub fn read_u8(&mut self) -> Option<u8> {
+        if self.remaining() < 1 {
+            return None;
+        }
+        let v = self.buf[self.offset];
+        self.offset += 1;
+        Some(v)
+    }
+
     pub fn read_u64(&mut self) -> Option<u64> {
         if self.remaining() < 8 {
             return None;
@@ -474,8 +483,11 @@ pub fn parse_variables(msg: &RawMessage, server_version: i32) -> Option<Vec<Unre
         let value = r.read_string()?;
         let type_name = r.read_string()?;
         let has_members = r.read_bool()?;
-        let (address, value_size) = if server_version >= 2 && r.remaining() >= 12 {
-            (r.read_u64().unwrap_or(0), r.read_i32().unwrap_or(0))
+        let (address, value_size) = if server_version >= 2 && r.remaining() >= 9 {
+            (
+                r.read_u64().unwrap_or(0),
+                i32::from(r.read_u8().unwrap_or(0)),
+            )
         } else {
             (0, 0)
         };
@@ -518,6 +530,54 @@ pub fn parse_set_breakpoint_ack(msg: &RawMessage) -> Option<(String, i32, i32)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_variables_v2_reads_u64_address_and_u8_value_size() {
+        let mut payload = Vec::new();
+        // count = 2
+        payload.extend_from_slice(&2i32.to_le_bytes());
+        for (name, val, ty, has_members, addr, sz) in [
+            (
+                "PreviewDamage",
+                "15.0",
+                "float32",
+                false,
+                0x1234_5678u64,
+                4u8,
+            ),
+            (
+                "DefaultHit",
+                "FCombatHitInfo{}",
+                "FCombatHitInfo",
+                true,
+                0x9abc_def0u64,
+                32u8,
+            ),
+        ] {
+            for s in [name, val, ty] {
+                let bytes = s.as_bytes();
+                payload.extend_from_slice(&((bytes.len() + 1) as i32).to_le_bytes());
+                payload.extend_from_slice(bytes);
+                payload.push(0);
+            }
+            payload.extend_from_slice(&(if has_members { 1i32 } else { 0i32 }).to_le_bytes());
+            payload.extend_from_slice(&addr.to_le_bytes());
+            payload.push(sz);
+        }
+        let msg = RawMessage {
+            msg_type_raw: MessageType::Variables as u8,
+            payload,
+        };
+        let vars = parse_variables(&msg, 2).expect("parse v2 variables");
+        assert_eq!(vars.len(), 2);
+        assert_eq!(vars[0].name, "PreviewDamage");
+        assert_eq!(vars[0].value, "15.0");
+        assert_eq!(vars[0].address, 0x1234_5678);
+        assert_eq!(vars[0].value_size, 4);
+        assert_eq!(vars[1].name, "DefaultHit");
+        assert!(vars[1].has_members);
+        assert_eq!(vars[1].value_size, 32);
+    }
 
     #[test]
     fn frame_decoder_handles_split_and_utf16_strings() {

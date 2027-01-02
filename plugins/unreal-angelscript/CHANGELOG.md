@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2027-01-02
+
+### Fixed
+
+- **LSP multi-frame UE DebugDatabase accumulation**: Real UE-AS 5.9 streams thousands of `DebugDatabase` chunks followed by `DebugDatabaseFinished`; accumulate all chunks in memory and flush once instead of overwriting the offline `.ue-db.json` cache per frame (verified on 6,650 frames / 21,205 types).
+- **LSP `__Namespace` struct merge**: Merge static `__TypeName` namespace chunks into existing `TypeName` struct/class entries instead of overwriting struct members (`FVector` now preserves all 94 struct + static members).
+- **DAP v2 `Variables` binary decoding**: Read `FAngelscriptVariable::ValueSize` as `uint8` (1 byte) instead of `i32` (4 bytes) to match real UE-AS 5.9 `AngelscriptDebugServer.h`, restoring full `Locals` and `this` variable inspection during PIE breakpoint pauses.
+
 ### Added
 
 - Offline completion for enum members via both `EDamageElement::` and `EDamageElement.`
