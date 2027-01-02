@@ -288,6 +288,26 @@ fn unreal_bridge_loop(
                 let _ = stream.write_all(&build_request_debug_database());
                 let mut decoder = FrameDecoder::default();
                 let mut buf = [0u8; 16384];
+                // Real UE-AS streams thousands of `DebugDatabase` chunks followed by
+                // `DebugDatabaseFinished`. Accumulate all chunks in memory and flush the
+                // merged JSON map once (on `DebugDatabaseFinished`, idle timeout, or EOF)
+                // so later chunks never overwrite earlier ones in `.ue-db.json`.
+                let mut accumulated_db = serde_json::Map::new();
+                let mut cache_dirty = false;
+                let flush_cache = |accumulated: &serde_json::Map<String, Value>,
+                                   dirty: &mut bool| {
+                    if !*dirty || accumulated.is_empty() {
+                        return;
+                    }
+                    let root = state.lock().ok().map(|st| st.workspace_root.clone());
+                    if let Some(root) = root {
+                        let _ = TypeDatabase::save_unreal_database_cache(
+                            root.as_deref(),
+                            &Value::Object(accumulated.clone()),
+                        );
+                    }
+                    *dirty = false;
+                };
 
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     match io::Read::read(&mut stream, &mut buf) {
@@ -295,24 +315,25 @@ fn unreal_bridge_loop(
                         Ok(n) => {
                             for msg in decoder.push(&buf[..n]) {
                                 match msg.msg_type() {
+                                    Some(MessageType::DebugDatabaseSettings) => {
+                                        accumulated_db.clear();
+                                        cache_dirty = false;
+                                    }
                                     Some(MessageType::DebugDatabase) => {
                                         if let Some(val) = parse_debug_database_json(&msg) {
-                                            let root = match state.lock() {
-                                                Ok(mut st) => {
-                                                    st.db.ingest_unreal_database(&val);
-                                                    Ok(st.workspace_root.clone())
+                                            if let Ok(mut st) = state.lock() {
+                                                st.db.ingest_unreal_database(&val);
+                                            }
+                                            if let Value::Object(map) = val {
+                                                for (k, v) in map {
+                                                    accumulated_db.insert(k, v);
                                                 }
-                                                Err(_) => Err(()),
-                                            };
-                                            if let Ok(root) = root {
-                                                // Persist outside the state lock; failures never
-                                                // interrupt the live UE connection.
-                                                let _ = TypeDatabase::save_unreal_database_cache(
-                                                    root.as_deref(),
-                                                    &val,
-                                                );
+                                                cache_dirty = true;
                                             }
                                         }
+                                    }
+                                    Some(MessageType::DebugDatabaseFinished) => {
+                                        flush_cache(&accumulated_db, &mut cache_dirty);
                                     }
                                     Some(MessageType::Diagnostics) => {
                                         if let Some(pkt) = parse_diagnostics(&msg) {
@@ -359,11 +380,13 @@ fn unreal_bridge_loop(
                                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                             ) =>
                         {
+                            flush_cache(&accumulated_db, &mut cache_dirty);
                             continue;
                         }
                         Err(_) => break,
                     }
                 }
+                flush_cache(&accumulated_db, &mut cache_dirty);
                 let _ = stream.write_all(&build_disconnect());
                 if let Ok(mut st) = state.lock() {
                     st.db.unreal_connected = false;
@@ -1171,5 +1194,91 @@ pub(crate) mod tests {
 
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn multi_frame_debug_database_merges_all_chunks_into_cache() {
+        let _lock = lock_cache_env();
+        let ws =
+            std::env::temp_dir().join(format!("winc-as-lsp-multichunk-ws-{}", std::process::id()));
+        let cache_dir = std::env::temp_dir().join(format!(
+            "winc-as-lsp-multichunk-cache-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&ws);
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let _env = EnvRestore::set("WINC_UE_AS_CACHE_DIR", cache_dir.as_os_str());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock UE port");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept lsp client");
+            let mut req_buf = [0u8; 64];
+            let _ = io::Read::read(&mut conn, &mut req_buf);
+
+            for chunk_json in [
+                r#"{"FVector":{"isStruct":true,"properties":{"X":["float"],"Y":["float"],"Z":["float"]},"methods":[{"name":"Size","return":"float","args":[]}]}}"#,
+                r#"{"AActor":{"inherits":"UObject","properties":{},"methods":[{"name":"GetActorLocation","return":"FVector","args":[]}]}}"#,
+            ] {
+                let mut payload = Vec::new();
+                payload.extend_from_slice(&((chunk_json.len() + 1) as i32).to_le_bytes());
+                payload.extend_from_slice(chunk_json.as_bytes());
+                payload.push(0);
+                let mut frame = Vec::new();
+                frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                frame.push(MessageType::DebugDatabase as u8);
+                frame.extend_from_slice(&payload);
+                let _ = io::Write::write_all(&mut conn, &frame);
+            }
+            let mut done = Vec::new();
+            done.extend_from_slice(&0u32.to_le_bytes());
+            done.push(MessageType::DebugDatabaseFinished as u8);
+            let _ = io::Write::write_all(&mut conn, &done);
+            let mut buf = [0u8; 64];
+            loop {
+                match io::Read::read(&mut conn, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let expected = TypeDatabase::cache_path_for_workspace(Some(&ws)).unwrap();
+        let _ = std::fs::remove_file(&expected);
+
+        let state = Arc::new(Mutex::new(LspState::new()));
+        state.lock().unwrap().workspace_root = Some(ws.clone());
+        let out = SharedOut::new(Out {
+            bytes: Arc::new(Mutex::new(Vec::new())),
+        });
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge = {
+            let state = Arc::clone(&state);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || unreal_bridge_loop("127.0.0.1", port, state, out, stop))
+        };
+
+        let mut both_present = false;
+        for _ in 0..80 {
+            if let Ok(raw) = std::fs::read_to_string(&expected)
+                && raw.contains("FVector")
+                && raw.contains("AActor")
+            {
+                both_present = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = bridge.join();
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        assert!(
+            both_present,
+            "multi-frame cache should contain both FVector and AActor"
+        );
     }
 }

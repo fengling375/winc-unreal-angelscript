@@ -514,20 +514,43 @@ impl TypeDatabase {
                 Vec::new()
             };
 
-            self.unreal_types.insert(
-                name.clone(),
-                DbType {
-                    name,
-                    kind,
-                    super_type,
-                    doc,
-                    location: None,
-                    from_unreal: true,
-                    properties,
-                    methods,
-                    enum_values,
-                },
-            );
+            match self.unreal_types.entry(name.clone()) {
+                std::collections::btree_map::Entry::Occupied(mut occ) => {
+                    let existing = occ.get_mut();
+                    // Real UE-AS emits both `FVector` (struct) and `__FVector` (static
+                    // namespace) across separate DebugDatabase chunks. Merge members
+                    // instead of letting the namespace chunk wipe out struct fields/methods.
+                    if existing.kind == TypeKind::Namespace && kind != TypeKind::Namespace {
+                        existing.kind = kind;
+                    }
+                    if existing.super_type.is_none() {
+                        existing.super_type = super_type;
+                    }
+                    if existing.doc.is_none() {
+                        existing.doc = doc;
+                    }
+                    existing.properties.extend(properties);
+                    existing.methods.extend(methods);
+                    for ev in enum_values {
+                        if !existing.enum_values.iter().any(|(n, _)| n == &ev.0) {
+                            existing.enum_values.push(ev);
+                        }
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(vac) => {
+                    vac.insert(DbType {
+                        name,
+                        kind,
+                        super_type,
+                        doc,
+                        location: None,
+                        from_unreal: true,
+                        properties,
+                        methods,
+                        enum_values,
+                    });
+                }
+            }
             count += 1;
         }
         count
@@ -2189,5 +2212,28 @@ class ASandboxGameMode : AGameModeBase
         assert_eq!(db.load_unreal_database_cache(Some(ws)), 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ingest_unreal_database_merges_namespace_chunk_into_existing_struct() {
+        let mut db = TypeDatabase::new();
+        db.ingest_unreal_database(&serde_json::json!({
+            "FVector": {
+                "isStruct": true,
+                "properties": { "X": ["float"], "Y": ["float"], "Z": ["float"] },
+                "methods": [{ "name": "Size", "return": "float", "args": [] }]
+            }
+        }));
+        db.ingest_unreal_database(&serde_json::json!({
+            "__FVector": {
+                "properties": { "ZeroVector": ["FVector"], "UpVector": ["FVector"] },
+                "methods": []
+            }
+        }));
+        let fv = db.get_type("FVector").expect("FVector should exist");
+        assert_eq!(fv.kind, TypeKind::Struct);
+        assert!(fv.properties.contains_key("X"));
+        assert!(fv.properties.contains_key("ZeroVector"));
+        assert!(fv.methods.contains_key("Size"));
     }
 }
