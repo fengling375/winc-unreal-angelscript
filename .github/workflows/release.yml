@@ -111,6 +111,7 @@ jobs:
           mkdir -p dist "stage/$TARGET_NAME"
           cp "target/$TARGET/release/$binary" "stage/$TARGET_NAME/"
           chmod +x "stage/$TARGET_NAME/$binary"
+          cp LICENSE THIRD_PARTY_NOTICES.txt "stage/$TARGET_NAME/"
           zip_name="unreal-angelscript-$TARGET_NAME.zip"
           zip="$PWD/dist/$zip_name"
           if [ "$RUNNER_OS" = Windows ]; then
@@ -124,6 +125,13 @@ jobs:
             }
             unzip -l "$zip"
           fi
+          # Every archive must ship the license and third-party notices.
+          for required in "$binary" LICENSE THIRD_PARTY_NOTICES.txt; do
+            if [ ! -f "stage/$TARGET_NAME/$required" ]; then
+              echo "$zip is missing $required" >&2
+              exit 1
+            fi
+          done
           ls -l "$zip"
 
       - uses: actions/upload-artifact@v4

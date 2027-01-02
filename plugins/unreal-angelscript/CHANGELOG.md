@@ -8,6 +8,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2027-01-02
+
+### Fixed
+
+- **No external files are written or replaced**: removed the startup installer and the `install-local`
+  command; the plugin never creates, overwrites or deletes `~/.local/bin/winc-unreal-as`,
+  `~/.winc-unreal-as/bin/...` or Windows equivalents, and `scripts/build-local.sh` only writes
+  `plugins/unreal-angelscript/.winc-bin/`.
+- **LSP / DAP run only the bundled binary**: `plugin.json` language servers and debuggers invoke
+  `${setting:serverPath}` (whose `discover.auto` resolves directly to Winc's verified `.winc-bin/`
+  binary instead of `PATH`), so a different program named `winc-unreal-as` on `PATH` cannot run in
+  place of the verified download.
+- **Debugger honors configured host/port**: `winc-unreal-as dap` accepts `--host` / `--port`
+  (default `127.0.0.1:27099`); `launch` / `attach` fall back to those defaults when the run
+  configuration omits `hostname` / `port` (or leaves a `${...}` placeholder), and
+  `contributes.debuggers[].arguments` no longer passes unexpanded `${setting:...}` text.
+- **Explorer page renders**: `winc/render` payloads include `"page": "explorer"` alongside
+  `tab` and `nodes`.
+- **Parser / protocol hardening**: truncated Unreal macros and unclosed delimiters at EOF no
+  longer panic; `FrameDecoder` rejects frames over 64 MiB, `read_string` validates lengths
+  against the remaining payload, and record parsers cap record counts / preallocation.
+- **Scope-aware rename**: `textDocument/prepareRename` / `textDocument/rename` resolve the
+  identifier under the cursor to a local/parameter, a script class member (matched by receiver
+  type across the inheritance family), an enum value, or a script global; unrelated classes with
+  the same member name are untouched, and Unreal C++ reflection members are never renamed.
+- **Debug source paths are validated**: DAP stack frames only expose existing local files under
+  the workspace root (UNC / network / device / `..` traversal paths are dropped and only the file
+  name is kept); LSP diagnostics reject the same unsafe `local_path` values.
+- **Third-party notices in release archives**: added `THIRD_PARTY_NOTICES.txt` at the repo root
+  and in the plugin folder; `release.yml` packages it together with `LICENSE` in all four
+  platform archives.
+- **Connection backoff**: when the Unreal DebugServer closes immediately, the LSP bridge now
+  waits with exponential backoff (500 ms up to 5 s) instead of reconnecting in a tight loop.
+- **Manifest permissions**: removed the unused `commands` permission and the bare
+  `winc-unreal-as` PATH command from `permissions`.
+
 ## [0.1.1] - 2027-01-02
 
 ### Fixed

@@ -1,6 +1,6 @@
 [package]
 name = "winc-unreal-as"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license-file = "LICENSE"
 description = "Pure-Rust all-in-one Winc code plugin, LSP server, and DAP debugger for Unreal Engine AngelScript"

@@ -8,6 +8,21 @@
 
 use serde_json::Value;
 
+/// Largest accepted payload of a single UE frame (64 MiB). Larger length prefixes are
+/// rejected outright so a malicious or corrupt server cannot make the client wait for or
+/// allocate an arbitrary amount of memory.
+pub const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
+
+/// Largest accepted length of a single `FString` payload (16 MiB).
+pub const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest number of records accepted from a count-prefixed array (`Diagnostics`, `CallStack`,
+/// `Variables`).
+pub const MAX_RECORDS: usize = 100_000;
+
+/// Fixed framing overhead of a payload (`[u32 len][u8 type]`).
+const FRAME_HEADER_BYTES: usize = 5;
+
 /// Exact `MessageType` discriminants matching `Hazelight/vscode-unreal-angelscript`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,12 +155,21 @@ impl RawMessage {
 #[derive(Default)]
 pub struct FrameDecoder {
     pending: Vec<u8>,
+    /// Length prefix of a frame whose header requested more than [`MAX_FRAME_SIZE`] payload
+    /// bytes: that many frame bytes are skipped before decoding resumes.
+    reject_remaining: usize,
 }
 
 impl FrameDecoder {
     pub fn push(&mut self, bytes: &[u8]) -> Vec<RawMessage> {
-        self.pending.extend_from_slice(bytes);
         let mut out = Vec::new();
+        let mut input = bytes;
+        if self.reject_remaining > 0 {
+            let skip = self.reject_remaining.min(input.len());
+            self.reject_remaining -= skip;
+            input = &input[skip..];
+        }
+        self.pending.extend_from_slice(input);
         while self.pending.len() >= 5 {
             let msglen = u32::from_le_bytes([
                 self.pending[0],
@@ -153,6 +177,15 @@ impl FrameDecoder {
                 self.pending[2],
                 self.pending[3],
             ]) as usize;
+            if msglen > MAX_FRAME_SIZE {
+                // Oversized frame: drop what is buffered, never wait for the declared size
+                // (e.g. 4 GiB), and skip the remaining frame bytes as they arrive.
+                let total = msglen.saturating_add(FRAME_HEADER_BYTES);
+                let buffered = self.pending.len().min(total);
+                self.reject_remaining = total - buffered;
+                self.pending.clear();
+                break;
+            }
             let msg_type_raw = self.pending[4];
             if msglen <= self.pending.len() - 5 {
                 let payload = self.pending[5..5 + msglen].to_vec();
@@ -162,6 +195,8 @@ impl FrameDecoder {
                     payload,
                 });
             } else {
+                // Incomplete frame: the header is bounded by MAX_FRAME_SIZE, so the buffer
+                // never grows beyond header + payload + one read chunk.
                 break;
             }
         }
@@ -235,26 +270,24 @@ impl<'a> PayloadReader<'a> {
             return Some(String::new());
         }
         if num < 0 {
-            let units = (-num) as usize;
+            let units = num.unsigned_abs() as usize;
             let byte_len = units.checked_mul(2)?;
-            if self.remaining() < byte_len {
+            if byte_len > MAX_STRING_BYTES || self.remaining() < byte_len {
                 return None;
             }
             let slice = &self.buf[self.offset..self.offset + byte_len];
             self.offset += byte_len;
-            let mut u16s: Vec<u16> = slice
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
+            let mut u16s: Vec<u16> = Vec::with_capacity(units);
+            for c in slice.as_chunks::<2>().0 {
+                u16s.push(u16::from_le_bytes([c[0], c[1]]));
+            }
             if u16s.last() == Some(&0) {
                 u16s.pop();
             }
             Some(String::from_utf16_lossy(&u16s))
         } else {
             let byte_len = num as usize;
-            if self.remaining() < byte_len {
+            if byte_len > MAX_STRING_BYTES || self.remaining() < byte_len {
                 return None;
             }
             let mut slice = &self.buf[self.offset..self.offset + byte_len];
@@ -265,7 +298,33 @@ impl<'a> PayloadReader<'a> {
             Some(String::from_utf8_lossy(slice).into_owned())
         }
     }
+
+    /// Reads a record count and validates it against [`MAX_RECORDS`], the remaining payload
+    /// bytes and the minimum serialized size of one record.
+    fn read_count(&mut self, min_item_bytes: usize) -> Option<usize> {
+        let raw = self.read_i32()?;
+        if raw < 0 {
+            return None;
+        }
+        let count = raw as usize;
+        if count > MAX_RECORDS {
+            return None;
+        }
+        if count
+            .checked_mul(min_item_bytes)
+            .is_none_or(|needed| needed > self.remaining())
+        {
+            return None;
+        }
+        Some(count)
+    }
 }
+
+/// Smallest possible serialized size of one record, used to cap initial allocation: the
+/// length prefix of at least one string plus the fixed fields.
+const DIAGNOSTIC_MIN_BYTES: usize = 4 + 4 + 4 + 4 + 4;
+const CALLSTACK_MIN_BYTES: usize = 4 + 4 + 4;
+const VARIABLE_MIN_BYTES: usize = 4 + 4 + 4 + 4;
 
 /// Outgoing frame builder (client -> Unreal Engine).
 pub struct PacketBuilder {
@@ -393,8 +452,8 @@ pub struct UnrealDiagnosticsPacket {
 pub fn parse_diagnostics(msg: &RawMessage) -> Option<UnrealDiagnosticsPacket> {
     let mut r = msg.reader();
     let local_path = r.read_string()?;
-    let count = r.read_i32()?.max(0) as usize;
-    let mut items = Vec::with_capacity(count.min(1024));
+    let count = r.read_count(DIAGNOSTIC_MIN_BYTES)?;
+    let mut items = Vec::with_capacity(count.min(r.remaining() / DIAGNOSTIC_MIN_BYTES));
     for _ in 0..count {
         let message = r.read_string()?;
         let line = r.read_i32()?.max(1) as u32;
@@ -447,8 +506,8 @@ pub struct UnrealStackFrame {
 
 pub fn parse_callstack(msg: &RawMessage) -> Option<Vec<UnrealStackFrame>> {
     let mut r = msg.reader();
-    let count = r.read_i32()?.max(0) as usize;
-    let mut frames = Vec::with_capacity(count.min(512));
+    let count = r.read_count(CALLSTACK_MIN_BYTES)?;
+    let mut frames = Vec::with_capacity(count.min(r.remaining() / CALLSTACK_MIN_BYTES));
     for _ in 0..count {
         let name = r.read_string()?;
         let source_path = r.read_string()?;
@@ -476,8 +535,8 @@ pub struct UnrealVariable {
 
 pub fn parse_variables(msg: &RawMessage, server_version: i32) -> Option<Vec<UnrealVariable>> {
     let mut r = msg.reader();
-    let count = r.read_i32()?.max(0) as usize;
-    let mut vars = Vec::with_capacity(count.min(2048));
+    let count = r.read_count(VARIABLE_MIN_BYTES)?;
+    let mut vars = Vec::with_capacity(count.min(r.remaining() / VARIABLE_MIN_BYTES));
     for _ in 0..count {
         let name = r.read_string()?;
         let value = r.read_string()?;
@@ -616,5 +675,136 @@ mod tests {
             payload: raw,
         };
         assert_eq!(msg.reader().read_string().as_deref(), Some("中文"));
+    }
+
+    #[test]
+    fn frame_decoder_rejects_oversized_4gib_header_without_allocating() {
+        let mut dec = FrameDecoder::default();
+        // 0xFFFF_FFFF (~4 GiB) length prefix followed by garbage.
+        let mut header = u32::MAX.to_le_bytes().to_vec();
+        header.push(MessageType::DebugDatabase as u8);
+        header.extend_from_slice(&[0xAB; 64]);
+        assert!(dec.push(&header).is_empty());
+        assert!(
+            dec.pending.is_empty(),
+            "buffer must be cleared on rejection"
+        );
+        assert!(dec.reject_remaining > 0);
+        // Feeding the rest of the rejected frame (more garbage) still yields nothing and
+        // never grows the buffer.
+        for _ in 0..8 {
+            assert!(dec.push(&[0xCD; 1024]).is_empty());
+            assert!(dec.pending.len() <= 8);
+        }
+        // Slightly over the limit (MAX_FRAME_SIZE + 1) is rejected too.
+        let mut dec = FrameDecoder::default();
+        let mut header = ((MAX_FRAME_SIZE + 1) as u32).to_le_bytes().to_vec();
+        header.push(MessageType::CallStack as u8);
+        assert!(dec.push(&header).is_empty());
+        assert!(dec.pending.is_empty());
+    }
+
+    #[test]
+    fn frame_decoder_handles_split_frames() {
+        let mut dec = FrameDecoder::default();
+        let frame = PacketBuilder::new(MessageType::PingAlive).finish_server_frame();
+        let mut first = dec.push(&frame[..2]);
+        first.extend(dec.push(&frame[2..]));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].msg_type(), Some(MessageType::PingAlive));
+    }
+
+    #[test]
+    fn read_string_rejects_huge_lengths() {
+        for len in [MAX_STRING_BYTES as i32 + 1, i32::MAX, -i32::MAX, i32::MIN] {
+            let mut payload = len.to_le_bytes().to_vec();
+            payload.extend_from_slice(&[b'A'; 32]);
+            let msg = RawMessage {
+                msg_type_raw: MessageType::DebugDatabase as u8,
+                payload,
+            };
+            assert!(
+                msg.reader().read_string().is_none(),
+                "length {len} must be rejected"
+            );
+        }
+        // A length that fits the limit but exceeds the payload is rejected as well.
+        let mut payload = 1024i32.to_le_bytes().to_vec();
+        payload.extend_from_slice(b"abc");
+        let msg = RawMessage {
+            msg_type_raw: MessageType::Diagnostics as u8,
+            payload,
+        };
+        assert!(msg.reader().read_string().is_none());
+    }
+
+    #[test]
+    fn record_parsers_reject_absurd_counts_without_oom() {
+        // Diagnostics: huge count with an empty body.
+        let mut payload = 2i32.to_le_bytes().to_vec();
+        payload.extend_from_slice(b"/Script/A.as\0");
+        payload.extend_from_slice(&i32::MAX.to_le_bytes());
+        let msg = RawMessage {
+            msg_type_raw: MessageType::Diagnostics as u8,
+            payload,
+        };
+        assert!(parse_diagnostics(&msg).is_none());
+
+        // Count over MAX_RECORDS even when the body could hold that many (padding).
+        let mut payload = 2i32.to_le_bytes().to_vec();
+        payload.extend_from_slice(b"/Script/A.as\0");
+        payload.extend_from_slice(&((MAX_RECORDS as i32) + 1).to_le_bytes());
+        payload.resize(payload.len() + 64, 0);
+        let msg = RawMessage {
+            msg_type_raw: MessageType::Diagnostics as u8,
+            payload,
+        };
+        assert!(parse_diagnostics(&msg).is_none());
+
+        // CallStack: huge count.
+        let mut payload = i32::MAX.to_le_bytes().to_vec();
+        let msg = RawMessage {
+            msg_type_raw: MessageType::CallStack as u8,
+            payload: payload.clone(),
+        };
+        assert!(parse_callstack(&msg).is_none());
+        payload = (-1i32).to_le_bytes().to_vec();
+        let msg = RawMessage {
+            msg_type_raw: MessageType::CallStack as u8,
+            payload: payload.clone(),
+        };
+        assert!(parse_callstack(&msg).is_none());
+
+        // Variables: huge count.
+        let mut payload = i32::MAX.to_le_bytes().to_vec();
+        let msg = RawMessage {
+            msg_type_raw: MessageType::Variables as u8,
+            payload: payload.clone(),
+        };
+        assert!(parse_variables(&msg, 2).is_none());
+        payload = i32::MIN.to_le_bytes().to_vec();
+        let msg = RawMessage {
+            msg_type_raw: MessageType::Variables as u8,
+            payload: payload.clone(),
+        };
+        assert!(parse_variables(&msg, 2).is_none());
+    }
+
+    #[test]
+    fn record_parser_accepts_valid_counts() {
+        let mut payload = i32::to_le_bytes(1).to_vec();
+        for s in ["UHero::Shoot", "/Script/Hero.as", "Hero"] {
+            payload.extend_from_slice(&((s.len() + 1) as i32).to_le_bytes());
+            payload.extend_from_slice(s.as_bytes());
+            payload.push(0);
+        }
+        payload.extend_from_slice(&10i32.to_le_bytes());
+        let msg = RawMessage {
+            msg_type_raw: MessageType::CallStack as u8,
+            payload,
+        };
+        let frames = parse_callstack(&msg).expect("valid call stack");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].source_path, "/Script/Hero.as");
     }
 }

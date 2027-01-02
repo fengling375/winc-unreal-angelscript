@@ -39,6 +39,13 @@ fn decode_all_frames(buf: &SharedBuf) -> Vec<Value> {
 fn end_to_end_lsp_with_mock_unreal_27099_server() {
     // No rootUri -> the bridge persists into the process cache dir; serialise on the env lock.
     let _lock = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Keep this bridge away from the helpers' process-wide default UE cache slot
+    // (`default.ue-db.json`): the session has no `rootUri`, so without an isolated cache
+    // directory a concurrently running test could restore a different workspace's cache and
+    // replace `UMockWeaponComponent` before completion runs.
+    let cache_dir = unique_temp_dir("e2e_lsp_cache");
+    let _env = EnvGuard::set("WINC_UE_AS_CACHE_DIR", cache_dir.to_str().unwrap());
+
     // 1. Start mock Unreal Editor TCP server pushing C++ reflection types
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -190,6 +197,7 @@ class UHeroWeapon : UMockWeaponComponent
         .find(|f| f.get("id") == Some(&json!(4)))
         .expect("documentSymbol response");
     assert_eq!(syms["result"][0]["name"], "UHeroWeapon");
+    let _ = std::fs::remove_dir_all(&cache_dir);
 }
 
 #[test]
@@ -254,7 +262,7 @@ fn end_to_end_dap_with_mock_unreal_debugger() {
     let out_clone = out_buf.clone();
     let dap_thread = thread::spawn(move || {
         let mut reader = std::io::BufReader::new(dap_rx);
-        run_dap_with_writer(&mut reader, out_clone).unwrap();
+        run_dap_with_writer(&mut reader, out_clone, "127.0.0.1".into(), port).unwrap();
     });
 
     write_frame(
@@ -351,11 +359,31 @@ fn end_to_end_winc_code_plugin_host_status_and_explorer() {
 
     let out_buf = SharedBuf::default();
     let mut reader = Cursor::new(input_bytes);
-    run_plugin_host_with_writer(&mut reader, out_buf.clone()).unwrap();
+    run_plugin_host_with_writer(&mut reader, out_buf.clone(), "127.0.0.1".into(), 27099).unwrap();
 
     let frames = decode_all_frames(&out_buf);
     assert!(frames.iter().any(|f| f["method"] == "winc/setStatus"));
-    assert!(frames.iter().any(|f| f["method"] == "winc/render"));
+    let renders: Vec<&Value> = frames
+        .iter()
+        .filter(|f| f["method"] == "winc/render")
+        .collect();
+    assert!(!renders.is_empty(), "expected winc/render frames");
+    for render in &renders {
+        let params = &render["params"];
+        assert_eq!(
+            params.get("page").and_then(Value::as_str),
+            Some("explorer"),
+            "winc/render must name the explorer page: {params}"
+        );
+        assert!(
+            params.get("tab").is_some(),
+            "winc/render must carry the tab: {params}"
+        );
+        assert!(
+            params.get("nodes").and_then(Value::as_array).is_some(),
+            "winc/render must carry the node tree: {params}"
+        );
+    }
     let open = frames
         .iter()
         .find(|f| f["method"] == "winc/openFile")
@@ -910,7 +938,7 @@ fn plugin_host_explorer_reconnect_and_clear_cache_buttons() {
 
     let out_buf = SharedBuf::default();
     let mut reader = Cursor::new(input);
-    run_plugin_host_with_writer(&mut reader, out_buf.clone()).unwrap();
+    run_plugin_host_with_writer(&mut reader, out_buf.clone(), "127.0.0.1".into(), 27099).unwrap();
     let frames = decode_all_frames(&out_buf);
 
     let renders: Vec<&Value> = frames
@@ -1331,4 +1359,458 @@ fn os_pipe_pair() -> (std::net::TcpStream, std::net::TcpStream) {
     let tx = std::net::TcpStream::connect(addr).unwrap();
     let (rx, _) = listener.accept().unwrap();
     (tx, rx)
+}
+
+/// Mock debug server that answers a `RequestCallStack` with one frame whose source path is
+/// `source_path`. Returns the bound port and the server thread.
+fn spawn_callstack_server(source_path: &'static str) -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        let Ok((mut sock, _)) = listener.accept() else {
+            return;
+        };
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = [0u8; 4096];
+        loop {
+            match sock.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) if n >= 5 => {
+                    let mtype = buf[4];
+                    if mtype == MessageType::RequestCallStack as u8 {
+                        let cs = PacketBuilder::new(MessageType::CallStack)
+                            .write_i32(1)
+                            .write_string("UHeroWeapon::Shoot")
+                            .write_string(source_path)
+                            .write_i32(6)
+                            .write_string("HeroWeapon")
+                            .finish_server_frame();
+                        let _ = sock.write_all(&cs);
+                    } else if mtype == MessageType::Disconnect as u8 {
+                        break;
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+        // Wait for the client's disconnect frame before exiting.
+        let mut drain = [0u8; 64];
+        let _ = sock.read(&mut drain);
+    });
+    (port, handle)
+}
+
+/// Runs `command` ("launch" or "attach") with `arguments` against a DAP process whose CLI
+/// default debug target is the mock server's port, and returns the `stackTrace` response.
+fn run_dap_stack_only(command: &str, arguments: Value, default_port: u16) -> Value {
+    let (mut client_tx, dap_rx) = os_pipe_pair();
+    let out_buf = SharedBuf::default();
+    let out_clone = out_buf.clone();
+    let dap_thread = thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(dap_rx);
+        run_dap_with_writer(&mut reader, out_clone, "127.0.0.1".into(), default_port).unwrap();
+    });
+    write_frame(
+        &mut client_tx,
+        &json!({"seq": 1, "type": "request", "command": "initialize"}),
+    )
+    .unwrap();
+    write_frame(
+        &mut client_tx,
+        &json!({"seq": 2, "type": "request", "command": command, "arguments": arguments}),
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(80));
+    write_frame(
+        &mut client_tx,
+        &json!({"seq": 3, "type": "request", "command": "stackTrace", "arguments": {"threadId": 1}}),
+    )
+    .unwrap();
+    write_frame(
+        &mut client_tx,
+        &json!({"seq": 4, "type": "request", "command": "disconnect"}),
+    )
+    .unwrap();
+    drop(client_tx);
+    dap_thread.join().unwrap();
+    let frames = decode_all_frames(&out_buf);
+    let launch_resp = frames
+        .iter()
+        .find(|f| f.get("request_seq") == Some(&json!(2)))
+        .cloned()
+        .expect("launch/attach response");
+    assert_eq!(
+        launch_resp["success"], true,
+        "launch response: {launch_resp}"
+    );
+    frames
+        .iter()
+        .find(|f| f["command"] == "stackTrace")
+        .cloned()
+        .expect("stackTrace response")
+}
+
+#[test]
+fn dap_launch_and_attach_fall_back_to_cli_host_port() {
+    let ws = unique_temp_dir("dap_fallback_ws");
+    std::fs::create_dir_all(ws.join("Script")).unwrap();
+    let hero = ws.join("Script/Hero.as");
+    std::fs::write(&hero, "class AHero {}\n").unwrap();
+    let hero_canonical = std::fs::canonicalize(&hero).unwrap();
+    // The workspace root doubles as the launch `cwd`: `workspaceFolder` is not a standard
+    // DAP launch field, so this exercises the more common launch configuration.
+    let hero_path: &'static str = Box::leak(
+        hero_canonical
+            .to_string_lossy()
+            .into_owned()
+            .into_boxed_str(),
+    );
+
+    for command in ["launch", "attach"] {
+        // No hostname / port in the request: the CLI default host/port is used.
+        let (port, server) = spawn_callstack_server(hero_path);
+        let resp = run_dap_stack_only(
+            command,
+            json!({"cwd": ws.to_string_lossy(), "workspaceFolder": ws.to_string_lossy()}),
+            port,
+        );
+        assert_eq!(
+            resp["body"]["stackFrames"][0]["name"], "UHeroWeapon::Shoot",
+            "{command} should connect to the CLI --port"
+        );
+        assert_eq!(
+            resp["body"]["stackFrames"][0]["source"]["path"],
+            hero_canonical.to_string_lossy().as_ref(),
+            "{command} should expose the in-workspace source path"
+        );
+        let _ = server.join();
+    }
+
+    // Explicit hostname / port in the request win over the CLI defaults.
+    let (port, server) = spawn_callstack_server(hero_path);
+    let closed = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let resp = run_dap_stack_only(
+        "launch",
+        json!({
+            "hostname": "127.0.0.1",
+            "port": port,
+            "cwd": ws.to_string_lossy()
+        }),
+        closed,
+    );
+    assert_eq!(
+        resp["body"]["stackFrames"][0]["name"], "UHeroWeapon::Shoot",
+        "request port should override the CLI default"
+    );
+    let _ = server.join();
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn dap_stack_frames_omit_paths_outside_workspace_or_on_network_shares() {
+    let ws = unique_temp_dir("dap_path_ws");
+    let outside = unique_temp_dir("dap_path_outside");
+    let secret = outside.join("Secret.as");
+    std::fs::write(&secret, "class ASecret {}\n").unwrap();
+    let secret_path: &'static str =
+        Box::leak(secret.to_string_lossy().into_owned().into_boxed_str());
+
+    for raw in [
+        r"\\192.168.1.10\share\Hero.as",
+        "//evil/share/Hero.as",
+        r"\\?\UNC\host\share\a.as",
+        "../../etc/passwd",
+        secret_path,
+    ] {
+        let (port, server) = spawn_callstack_server(raw);
+        let resp = run_dap_stack_only("launch", json!({"cwd": ws.to_string_lossy()}), port);
+        let frame = &resp["body"]["stackFrames"][0];
+        assert!(
+            frame["source"].get("path").is_none(),
+            "unsafe server path {raw:?} must not reach Winc: {frame}"
+        );
+        assert!(frame["source"]["name"].is_string());
+        let _ = server.join();
+    }
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn plugin_manifest_launches_bundled_binary_without_path_or_commands_permission() {
+    let manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string("plugins/unreal-angelscript/plugin.json").unwrap(),
+    )
+    .unwrap();
+    let permissions = manifest["permissions"].as_array().unwrap();
+    assert!(
+        !permissions.iter().any(|p| p == "commands"),
+        "the unused `commands` permission must be gone"
+    );
+    assert!(
+        !permissions.iter().any(|p| p["command"] == "winc-unreal-as"),
+        "bare PATH program name must not be granted"
+    );
+    let settings = manifest["contributes"]["settings"].as_array().unwrap();
+    let server_path = settings
+        .iter()
+        .find(|s| s["key"] == "serverPath")
+        .expect("serverPath setting must exist");
+    assert_eq!(server_path["type"], "choice");
+    assert!(
+        server_path["discover"]["auto"]["macos"]
+            .as_str()
+            .unwrap()
+            .ends_with("/.winc-bin/winc-unreal-as")
+    );
+    assert!(
+        server_path["discover"]["auto"]["windows"]
+            .as_str()
+            .unwrap()
+            .ends_with("/.winc-bin/winc-unreal-as.exe")
+    );
+    let servers = manifest["contributes"]["languageServers"]
+        .as_array()
+        .unwrap();
+    assert_eq!(servers.len(), 1, "cross-platform language server entry");
+    let server = &servers[0];
+    assert_eq!(server["platforms"], json!(["macos", "windows"]));
+    assert!(
+        server.get("localBin").is_none(),
+        "must not rely on project-relative localBin or PATH"
+    );
+    let command = server["command"].as_str().unwrap();
+    assert_eq!(
+        command,
+        "${setting:serverPath} lsp --host ${setting:unrealHost} --port ${setting:unrealPort}"
+    );
+    let debugger = &manifest["contributes"]["debuggers"][0];
+    assert!(
+        debugger.get("arguments").is_none(),
+        "${{setting:...}} is not substituted in debugger arguments"
+    );
+    assert!(debugger.get("localBin").is_none());
+    let cmds = debugger["commands"].as_array().unwrap();
+    assert_eq!(
+        cmds[0],
+        "${setting:serverPath} dap --host ${setting:unrealHost} --port ${setting:unrealPort}"
+    );
+}
+
+#[test]
+fn lsp_rename_only_renames_the_matching_class_member() {
+    const SCRIPT: &str = r#"UCLASS()
+class AAlpha : AActor
+{
+    UPROPERTY()
+    int32 Value = 0;
+
+    UFUNCTION()
+    void Reset()
+    {
+        Value = 0;
+    }
+};
+
+UCLASS()
+class ABeta : AActor
+{
+    UPROPERTY()
+    int32 Value = 0;
+
+    UFUNCTION()
+    void Reset()
+    {
+        Value = 1;
+    }
+};
+
+void UseBoth()
+{
+    AAlpha Alpha;
+    ABeta Beta;
+    Alpha.Reset();
+    Beta.Reset();
+    Alpha.Value = 10;
+    Beta.Value = 20;
+}
+"#;
+    let _lock = CACHE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ws = unique_temp_dir("lsp_rename_ws");
+    let cache_dir = unique_temp_dir("lsp_rename_cache");
+    let _env = EnvGuard::set("WINC_UE_AS_CACHE_DIR", cache_dir.to_str().unwrap());
+    let root_uri = format!("file://{}", ws.to_string_lossy());
+    let script_path = ws.join("Script/TwoClasses.as");
+    let script_uri = format!("file://{}", script_path.to_string_lossy());
+    let closed_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let (mut client_tx, server_rx) = os_pipe_pair();
+    let out_buf = SharedBuf::default();
+    let out_clone = out_buf.clone();
+    let lsp_thread = thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(server_rx);
+        run_lsp_with_writer(&mut reader, out_clone, "127.0.0.1".into(), closed_port).unwrap();
+    });
+
+    let alpha_decl_line = SCRIPT
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("void Reset()"))
+        .unwrap()
+        .0 as u32;
+    let reset_col = SCRIPT
+        .lines()
+        .nth(alpha_decl_line as usize)
+        .unwrap()
+        .find("Reset")
+        .unwrap() as u32
+        + 2;
+    let alpha_call_line = SCRIPT
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("Alpha.Reset();"))
+        .unwrap()
+        .0 as u32;
+    let call_col = SCRIPT
+        .lines()
+        .nth(alpha_call_line as usize)
+        .unwrap()
+        .find("Reset")
+        .unwrap() as u32
+        + 2;
+    let unreal_line = SCRIPT
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("AActor"))
+        .unwrap()
+        .0 as u32;
+    let unreal_col = SCRIPT
+        .lines()
+        .nth(unreal_line as usize)
+        .unwrap()
+        .find("AActor")
+        .unwrap() as u32
+        + 2;
+
+    write_frame(
+        &mut client_tx,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "rootUri": root_uri }
+        }),
+    )
+    .unwrap();
+    write_frame(
+        &mut client_tx,
+        &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+    )
+    .unwrap();
+    write_frame(
+        &mut client_tx,
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": script_uri,
+                    "languageId": "angelscript",
+                    "version": 1,
+                    "text": SCRIPT
+                }
+            }
+        }),
+    )
+    .unwrap();
+    write_frame(
+        &mut client_tx,
+        &json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": script_uri },
+                "position": { "line": alpha_decl_line, "character": reset_col },
+                "newName": "ResetState"
+            }
+        }),
+    )
+    .unwrap();
+    write_frame(
+        &mut client_tx,
+        &json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/rename",
+            "params": {
+                "textDocument": { "uri": script_uri },
+                "position": { "line": alpha_call_line, "character": call_col },
+                "newName": "ResetState"
+            }
+        }),
+    )
+    .unwrap();
+    write_frame(
+        &mut client_tx,
+        &json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/prepareRename",
+            "params": {
+                "textDocument": { "uri": script_uri },
+                "position": { "line": unreal_line, "character": unreal_col }
+            }
+        }),
+    )
+    .unwrap();
+    write_frame(
+        &mut client_tx,
+        &json!({"jsonrpc": "2.0", "id": 9, "method": "shutdown"}),
+    )
+    .unwrap();
+    write_frame(&mut client_tx, &json!({"jsonrpc": "2.0", "method": "exit"})).unwrap();
+    drop(client_tx);
+    lsp_thread.join().unwrap();
+
+    let frames = decode_all_frames(&out_buf);
+    let find = |id: i64| {
+        frames
+            .iter()
+            .find(|f| f.get("id") == Some(&json!(id)))
+            .unwrap_or_else(|| panic!("missing response id {id}: {frames:?}"))
+    };
+    let resp2 = find(2);
+    let resp3 = find(3);
+    let resp4 = find(4);
+    let edits = |resp: &Value| -> Vec<(u32, u32, u32, String)> {
+        let mut out = Vec::new();
+        if let Some(map) = resp["result"]["changes"].as_object() {
+            for (uri, list) in map {
+                let _ = uri;
+                for e in list.as_array().into_iter().flatten() {
+                    out.push((
+                        e["range"]["start"]["line"].as_u64().unwrap() as u32,
+                        e["range"]["start"]["character"].as_u64().unwrap() as u32,
+                        e["range"]["end"]["character"].as_u64().unwrap() as u32,
+                        e["newText"].as_str().unwrap().to_owned(),
+                    ));
+                }
+            }
+        }
+        out
+    };
+    let e2 = edits(resp2);
+    let e3 = edits(resp3);
+    assert_eq!(e2, e3, "rename from declaration and call must match");
+    assert_eq!(e2.len(), 2, "only AAlpha::Reset and Alpha.Reset(): {e2:?}");
+    assert!(e2.iter().all(|(_, _, _, name)| name == "ResetState"));
+    let lines: Vec<u32> = e2.iter().map(|(l, _, _, _)| *l).collect();
+    assert!(lines.contains(&alpha_decl_line), "{lines:?}");
+    assert!(lines.contains(&alpha_call_line), "{lines:?}");
+    // The Unreal C++ reflection base (AActor) cannot be renamed.
+    assert!(
+        resp4["result"].is_null(),
+        "prepareRename on AActor: {}",
+        resp4["result"]
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&cache_dir);
 }

@@ -20,6 +20,44 @@ pub struct SymbolLocation {
     pub span: Span,
 }
 
+/// What an identifier under the cursor refers to, as decided by [`TypeDatabase::resolve_rename`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameTarget {
+    /// A local variable or parameter: only occurrences inside the declaring function body
+    /// (from the declaration to its closing brace) are renamed.
+    Local {
+        uri: String,
+        decl_byte: usize,
+        fn_end: usize,
+    },
+    /// An enum value of a script `enum`.
+    EnumValue { enum_name: String },
+    /// A property or method declared by a script class / struct / interface. `family` is the
+    /// declaring type plus every script type in its inheritance chain; references are matched
+    /// by receiver type, never by name alone.
+    Member {
+        family: Vec<String>,
+        decl_types: Vec<String>,
+    },
+    /// A script type name or a script global function / variable.
+    Global { name: String },
+}
+
+/// One occurrence of a renamed symbol.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameOccurrence {
+    pub uri: String,
+    pub span: Span,
+}
+
+/// Result of [`TypeDatabase::resolve_rename`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameResolution {
+    pub word: String,
+    pub target: RenameTarget,
+    pub occurrences: Vec<RenameOccurrence>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DbMethod {
     pub name: String,
@@ -1046,6 +1084,567 @@ impl TypeDatabase {
             }
         }
         out
+    }
+
+    // ---------------------------------------------------------------------
+    // Scope-aware rename (`textDocument/prepareRename` / `textDocument/rename`)
+    // ---------------------------------------------------------------------
+
+    /// Resolves the identifier under `(line, col)` in `uri` to the script symbol it names and
+    /// returns every occurrence belonging to that symbol. `None` when the identifier cannot be
+    /// attributed to a unique script symbol: Unreal C++ reflection members, keywords, unknown
+    /// names, or declarations ambiguous between several script types.
+    pub fn resolve_rename(&self, uri: &str, line: u32, col: u32) -> Option<RenameResolution> {
+        let src = self.sources.get(uri)?;
+        let (word, _, _) = word_context_at(src, line, col);
+        if word.is_empty() {
+            return None;
+        }
+        let tokens = crate::relocate::lex_tokens(src);
+        let tok_idx = tokens.iter().position(|t| {
+            t.kind == crate::relocate::TokKind::Ident
+                && t.text == word
+                && t.span.start.line == line
+                && col >= t.span.start.col
+                && col <= t.span.end.col
+        })?;
+        let tok = &tokens[tok_idx];
+        let cursor_byte = tok.byte;
+        let m = self.modules.get(uri)?;
+
+        if let Some(res) = self.local_rename(uri, src, m, &tokens, tok_idx, cursor_byte) {
+            return Some(res);
+        }
+        if let Some(res) = self.member_access_rename(uri, src, line, &word, col) {
+            return Some(res);
+        }
+        if let Some(res) = self.member_decl_rename(uri, &word) {
+            return Some(res);
+        }
+        if let Some((_, enclosing)) = self.enclosing_script_type(uri, line)
+            && enclosing.kind != TypeKind::Enum
+            && let Some(res) = self.bare_member_rename(uri, line, enclosing, &word)
+        {
+            return Some(res);
+        }
+        if let Some(res) = self.enum_value_rename(uri, src, line, &word) {
+            return Some(res);
+        }
+        if self
+            .script_types
+            .get(&word)
+            .is_some_and(|ty| ty.location.is_some())
+        {
+            return Some(self.global_rename(&word));
+        }
+        if self.global_functions.contains_key(&word) || self.global_properties.contains_key(&word) {
+            return Some(self.global_rename(&word));
+        }
+        None
+    }
+
+    /// Enclosing script type whose body contains `line`.
+    fn enclosing_script_type<'a>(
+        &'a self,
+        uri: &str,
+        line: u32,
+    ) -> Option<(usize, &'a ParsedType)> {
+        let m = self.modules.get(uri)?;
+        m.types
+            .iter()
+            .enumerate()
+            .find(|(_, ty)| line >= ty.span.start.line && line <= ty.span.end.line)
+    }
+
+    /// Renames a parameter or local variable inside the function / method that declares it.
+    fn local_rename(
+        &self,
+        uri: &str,
+        src: &str,
+        m: &ParsedModule,
+        tokens: &[crate::relocate::Tok],
+        tok_idx: usize,
+        cursor_byte: usize,
+    ) -> Option<RenameResolution> {
+        use crate::relocate::TokKind;
+        let line = tokens[tok_idx].span.start.line;
+        let word = tokens[tok_idx].text.clone();
+        let func = m
+            .types
+            .iter()
+            .flat_map(|ty| ty.methods.iter())
+            .chain(m.functions.iter())
+            .find(|f| line >= f.span.start.line && line <= f.span.end.line)?;
+        let (fn_start, fn_end) = self.span_bytes(src, func.span);
+        let is_param = func.params.iter().any(|p| p.name == word);
+        let decl_byte = if is_param {
+            // Parameter name inside the signature: last identifier of a parameter group.
+            let open = tokens
+                .iter()
+                .position(|t| t.byte >= fn_start && t.kind == TokKind::Punct('('))?;
+            let mut depth = 0i32;
+            let mut decl = None;
+            let mut j = open;
+            while j < tokens.len() && tokens[j].byte < fn_end {
+                match tokens[j].kind {
+                    TokKind::Punct('(') => depth += 1,
+                    TokKind::Punct(')') => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    TokKind::Ident if depth == 1 && tokens[j].text == word => {
+                        let next_is_sep = tokens
+                            .get(j + 1)
+                            .is_some_and(|n| matches!(n.kind, TokKind::Punct(',' | ')' | '=')));
+                        if next_is_sep {
+                            decl = Some(tokens[j].byte);
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            decl?
+        } else {
+            // Local declaration `<Type> Word ...` inside the body is the only rename anchor.
+            let prev = tokens.get(tok_idx.checked_sub(1)?)?;
+            let next = tokens.get(tok_idx + 1)?;
+            let prev_ok = matches!(prev.kind, TokKind::Ident | TokKind::Keyword)
+                || matches!(prev.kind, TokKind::Punct('&' | '>' | '*'));
+            let next_ok = matches!(next.kind, TokKind::Punct('=' | ';' | ','));
+            if !(prev_ok && next_ok) {
+                return None;
+            }
+            cursor_byte
+        };
+        let mut occ = Vec::new();
+        for t in tokens {
+            if t.kind != TokKind::Ident || t.text != word || t.byte < decl_byte || t.byte >= fn_end
+            {
+                continue;
+            }
+            // `obj.word` / `Type::word` is a member access, not the local.
+            if t.preceded_by.is_some() {
+                continue;
+            }
+            occ.push(RenameOccurrence {
+                uri: uri.to_owned(),
+                span: t.span,
+            });
+        }
+        if occ.is_empty() {
+            return None;
+        }
+        Some(RenameResolution {
+            word,
+            target: RenameTarget::Local {
+                uri: uri.to_owned(),
+                decl_byte,
+                fn_end,
+            },
+            occurrences: occ,
+        })
+    }
+
+    fn span_bytes(&self, src: &str, span: Span) -> (usize, usize) {
+        let lines = crate::relocate::line_starts(src);
+        let at = |line: u32, col: u32| -> usize {
+            let start = *lines.get(line as usize).unwrap_or(&src.len());
+            if start >= src.len() {
+                return src.len();
+            }
+            let rest = &src[start..];
+            for (n, (b, _)) in rest.char_indices().enumerate() {
+                if n as u32 >= col {
+                    return start + b;
+                }
+            }
+            start + rest.lines().next().map(str::len).unwrap_or(rest.len())
+        };
+        (
+            at(span.start.line, span.start.col),
+            at(span.end.line, span.end.col),
+        )
+    }
+
+    /// Script types in the inheritance family of `name`: `name`, its script ancestors and its
+    /// script descendants.
+    fn script_family(&self, name: &str) -> Vec<String> {
+        let mut family = Vec::new();
+        let mut cur = Some(normalize_type_name(name));
+        while let Some(n) = cur {
+            if family.contains(&n) || !self.script_types.contains_key(&n) {
+                break;
+            }
+            family.push(n.clone());
+            cur = self
+                .script_types
+                .get(&n)
+                .and_then(|t| t.super_type.clone())
+                .map(|s| normalize_type_name(&s));
+        }
+        // Descendants: any script type whose ancestor chain reaches a type already in the
+        // family.
+        loop {
+            let mut added = false;
+            for other in self.script_types.values() {
+                if other.location.is_none() || family.contains(&other.name) {
+                    continue;
+                }
+                let mut sup = other
+                    .super_type
+                    .as_deref()
+                    .map(normalize_type_name)
+                    .unwrap_or_default();
+                let mut hops = 0;
+                while !sup.is_empty() && hops < 64 {
+                    if family.contains(&sup) {
+                        family.push(other.name.clone());
+                        added = true;
+                        break;
+                    }
+                    hops += 1;
+                    sup = self
+                        .get_type(&sup)
+                        .and_then(|t| t.super_type.clone())
+                        .map(|x| normalize_type_name(&x))
+                        .unwrap_or_default();
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        family
+    }
+
+    /// Script types that declare `word` as a property or method.
+    fn declaring_script_types(&self, word: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for ty in self.script_types.values() {
+            if ty.location.is_some()
+                && (ty.properties.contains_key(word) || ty.methods.contains_key(word))
+            {
+                out.push(ty.name.clone());
+            }
+        }
+        out
+    }
+
+    fn member_access_rename(
+        &self,
+        uri: &str,
+        src: &str,
+        line: u32,
+        word: &str,
+        col: u32,
+    ) -> Option<RenameResolution> {
+        let line_str = src.lines().nth(line as usize)?;
+        let (tok_start, tok_end) = crate::as_parser::ident_span_at(line_str, col);
+        let _ = (tok_start, tok_end);
+        let (w, recv, is_dc) = word_context_at(src, line, col);
+        if w != word {
+            return None;
+        }
+        let recv = recv?;
+        if is_dc {
+            let ty = self.get_type(&recv)?;
+            if ty.from_unreal {
+                return None;
+            }
+            return self.member_resolution(ty.name.clone(), word);
+        }
+        let r_type = if self.get_type(&recv).is_some() {
+            recv
+        } else {
+            self.infer_receiver_type(uri, line, &recv)?
+        };
+        let ty = self.get_type(&r_type)?;
+        if ty.from_unreal {
+            return None;
+        }
+        // The receiver's type may inherit the member from a base class: rename the member at
+        // the type that actually declares it.
+        let decl_type = self
+            .declaring_type_in_family(&ty.name, word)
+            .unwrap_or(ty.name.clone());
+        self.member_resolution(decl_type, word)
+    }
+
+    /// The type in `family` (starting at `type_name`) that declares `word`, preferring the
+    /// closest declaring ancestor.
+    fn declaring_type_in_family(&self, type_name: &str, word: &str) -> Option<String> {
+        let mut cur = Some(normalize_type_name(type_name));
+        while let Some(name) = cur {
+            if let Some(ty) = self.get_type(&name) {
+                if ty.location.is_some()
+                    && (ty.properties.contains_key(word) || ty.methods.contains_key(word))
+                {
+                    return Some(ty.name.clone());
+                }
+                cur = ty.super_type.as_deref().map(normalize_type_name);
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    fn member_decl_rename(&self, uri: &str, word: &str) -> Option<RenameResolution> {
+        let decls = self.declaring_script_types(word);
+        if decls.len() != 1 {
+            return None;
+        }
+        let decl = decls.into_iter().next()?;
+        let _ = uri;
+        if self
+            .script_types
+            .get(&decl)
+            .is_some_and(|t| t.kind == TypeKind::Enum)
+        {
+            return Some(self.enum_value_resolution(&decl, word));
+        }
+        self.member_resolution(decl, word)
+    }
+
+    fn bare_member_rename(
+        &self,
+        uri: &str,
+        line: u32,
+        enclosing: &ParsedType,
+        word: &str,
+    ) -> Option<RenameResolution> {
+        let family = self.script_family(&enclosing.name);
+        let decls = self.declaring_script_types(word);
+        if !decls.iter().any(|d| family.contains(d)) {
+            return None;
+        }
+        // A bare occurrence is only this family's member when the cursor sits inside one of
+        // the declaring types.
+        if !decls.contains(&enclosing.name) {
+            return None;
+        }
+        let _ = (uri, line);
+        self.member_resolution(enclosing.name.clone(), word)
+    }
+
+    fn member_resolution(&self, decl_type: String, word: &str) -> Option<RenameResolution> {
+        let decl_types = self.declaring_script_types(word);
+        if decl_types.is_empty() {
+            return None;
+        }
+        let family = self.script_family(&decl_type);
+        if !family.iter().any(|f| decl_types.contains(f)) {
+            return None;
+        }
+        // Bare occurrences are renamed inside any type of the member's inheritance family
+        // (a base member is used unqualified in derived classes too, and a derived override
+        // shadows the base in its own body); `.` / `::` accesses are matched by receiver type.
+        let mut occ: Vec<RenameOccurrence> = Vec::new();
+        for (u, m) in &self.modules {
+            let Some(src) = self.sources.get(u) else {
+                continue;
+            };
+            for t in &crate::relocate::lex_tokens(src) {
+                if t.kind != crate::relocate::TokKind::Ident || t.text != word {
+                    continue;
+                }
+                let include = match t.preceded_by {
+                    Some(is_dc) => {
+                        self.access_matches(u, src, t.span.start.line, word, is_dc, &family)
+                    }
+                    None => {
+                        let line = t.span.start.line;
+                        m.types.iter().any(|ty| {
+                            family.iter().any(|f| f == &ty.name)
+                                && line >= ty.span.start.line
+                                && line <= ty.span.end.line
+                        })
+                    }
+                };
+                if include {
+                    occ.push(RenameOccurrence {
+                        uri: u.clone(),
+                        span: t.span,
+                    });
+                }
+            }
+        }
+        if occ.is_empty() {
+            return None;
+        }
+        Some(RenameResolution {
+            word: word.to_owned(),
+            target: RenameTarget::Member { family, decl_types },
+            occurrences: occ,
+        })
+    }
+
+    /// Whether a `.` / `::` access of `word` on `line` targets a member of `family`: the
+    /// receiver's inferred type is in the family and resolves `word` as a member.
+    fn access_matches(
+        &self,
+        uri: &str,
+        src: &str,
+        line: u32,
+        word: &str,
+        is_dc: bool,
+        family: &[String],
+    ) -> bool {
+        let Some(line_str) = src.lines().nth(line as usize) else {
+            return false;
+        };
+        let Some(pos) = line_str.find(word) else {
+            return false;
+        };
+        let (w, recv, _) = word_context_at(src, line, pos as u32 + 1);
+        if w != word {
+            return false;
+        }
+        let Some(recv) = recv else {
+            return false;
+        };
+        let recv_type = if is_dc {
+            let recv_norm = normalize_type_name(&recv);
+            let Some(t) = self.get_type(&recv_norm) else {
+                return false;
+            };
+            if t.from_unreal {
+                return false;
+            }
+            if !family.iter().any(|f| f == &recv_norm)
+                && !t.enum_values.iter().any(|(n, _)| n == word)
+            {
+                return false;
+            }
+            recv_norm
+        } else {
+            let inferred = if self.get_type(&recv).is_some() {
+                Some(recv.clone())
+            } else {
+                self.infer_receiver_type(uri, line, &recv)
+            };
+            match inferred {
+                Some(t) if family.iter().any(|f| f == &t) => t,
+                _ => return false,
+            }
+        };
+        let (props, meths) = self.members_of_type(&recv_type);
+        props.iter().any(|p| p.name == word)
+            || meths.iter().any(|m| m.name == word)
+            || self
+                .get_type(&recv_type)
+                .is_some_and(|t| t.enum_values.iter().any(|(n, _)| n == word))
+    }
+
+    fn enum_value_resolution(&self, enum_name: &str, word: &str) -> RenameResolution {
+        let mut occ = Vec::new();
+        for u in self.modules.keys() {
+            let Some(src) = self.sources.get(u) else {
+                continue;
+            };
+            for t in crate::relocate::lex_tokens(src) {
+                if t.kind != crate::relocate::TokKind::Ident || t.text != word {
+                    continue;
+                }
+                let line = t.span.start.line;
+                let include = if t.preceded_by.is_some() {
+                    let line_str = src.lines().nth(line as usize).unwrap_or("");
+                    let pos = line_str.find(word).unwrap_or(0);
+                    let (_, recv, _) = word_context_at(src, line, pos as u32 + 1);
+                    recv.as_deref() == Some(enum_name)
+                } else {
+                    self.enclosing_script_type(u, line)
+                        .is_some_and(|(_, ty)| ty.kind == TypeKind::Enum && ty.name == enum_name)
+                };
+                if include {
+                    occ.push(RenameOccurrence {
+                        uri: u.clone(),
+                        span: t.span,
+                    });
+                }
+            }
+        }
+        RenameResolution {
+            word: word.to_owned(),
+            target: RenameTarget::EnumValue {
+                enum_name: enum_name.to_owned(),
+            },
+            occurrences: occ,
+        }
+    }
+
+    fn enum_value_rename(
+        &self,
+        uri: &str,
+        src: &str,
+        line: u32,
+        word: &str,
+    ) -> Option<RenameResolution> {
+        let mut candidates: Vec<String> = self
+            .script_types
+            .values()
+            .filter(|ty| {
+                ty.location.is_some()
+                    && ty.kind == TypeKind::Enum
+                    && ty.enum_values.iter().any(|(n, _)| n == word)
+            })
+            .map(|ty| ty.name.clone())
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        if let Some(line_str) = src.lines().nth(line as usize)
+            && let Some(pos) = line_str.find(word)
+        {
+            let pos = pos as u32;
+            let (_, recv, _) = word_context_at(src, line, pos + 1);
+            match recv {
+                Some(r) => candidates.retain(|c| c == &r),
+                None => {
+                    let enclosing = self.enclosing_script_type(uri, line)?;
+                    if enclosing.1.kind != TypeKind::Enum {
+                        return None;
+                    }
+                    candidates.retain(|c| c == &enclosing.1.name);
+                }
+            }
+        }
+        if candidates.len() != 1 {
+            return None;
+        }
+        Some(self.enum_value_resolution(&candidates[0], word))
+    }
+
+    fn global_rename(&self, name: &str) -> RenameResolution {
+        let mut occ = Vec::new();
+        for u in self.modules.keys() {
+            let Some(src) = self.sources.get(u) else {
+                continue;
+            };
+            for t in crate::relocate::lex_tokens(src) {
+                if t.kind != crate::relocate::TokKind::Ident || t.text != name {
+                    continue;
+                }
+                // `a.name` / `A::name` is a member or namespaced access, not this global.
+                if t.preceded_by.is_some() {
+                    continue;
+                }
+                occ.push(RenameOccurrence {
+                    uri: u.clone(),
+                    span: t.span,
+                });
+            }
+        }
+        RenameResolution {
+            word: name.to_owned(),
+            target: RenameTarget::Global {
+                name: name.to_owned(),
+            },
+            occurrences: occ,
+        }
     }
 
     pub fn hover_markdown(&self, uri: &str, line: u32, col: u32) -> Option<String> {
@@ -2235,5 +2834,362 @@ class ASandboxGameMode : AGameModeBase
         assert!(fv.properties.contains_key("X"));
         assert!(fv.properties.contains_key("ZeroVector"));
         assert!(fv.methods.contains_key("Size"));
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    const TWO_CLASSES: &str = r#"UCLASS()
+class AAlpha : AActor
+{
+    UPROPERTY()
+    int32 Value = 0;
+
+    UFUNCTION()
+    void Reset()
+    {
+        Value = 0;
+    }
+};
+
+UCLASS()
+class ABeta : AActor
+{
+    UPROPERTY()
+    int32 Value = 0;
+
+    UFUNCTION()
+    void Reset()
+    {
+        Value = 1;
+    }
+
+    void UseBeta()
+    {
+        this.Reset();
+        this.Value = 2;
+        ABeta Other;
+        Other.Reset();
+        Other.Value = 3;
+    }
+};
+
+void FreeFunction()
+{
+    AAlpha A = AAlpha();
+    ABeta B = ABeta();
+    A.Reset();
+    B.Reset();
+    A.Value = 4;
+    B.Value = 5;
+}
+"#;
+
+    const INHERITANCE: &str = r#"class ABase
+{
+    int Count = 0;
+    void Tick()
+    {
+        Count = Count + 1;
+    }
+}
+
+class ADerived : ABase
+{
+    void Run()
+    {
+        Tick();
+        Count = 2;
+    }
+}
+
+void UseDerived()
+{
+    ADerived D;
+    D.Tick();
+}
+
+void UseBase()
+{
+    ABase B;
+    B.Tick();
+}
+"#;
+
+    fn lines_of(occ: &[RenameOccurrence]) -> Vec<u32> {
+        let mut v: Vec<u32> = occ.iter().map(|o| o.span.start.line).collect();
+        v.sort();
+        v
+    }
+
+    fn line_of(src: &str, needle: &str) -> u32 {
+        src.lines()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle}")) as u32
+    }
+
+    #[test]
+    fn rename_method_in_one_class_does_not_touch_unrelated_class() {
+        let mut db = TypeDatabase::new();
+        let uri = "file:///Script/TwoClasses.as";
+        db.update_document(uri, "/Script/TwoClasses.as", TWO_CLASSES.into());
+        let decl_line = line_of(TWO_CLASSES, "void Reset()");
+        let col = TWO_CLASSES
+            .lines()
+            .nth(decl_line as usize)
+            .unwrap()
+            .find("Reset")
+            .unwrap() as u32
+            + 2;
+        let res = db
+            .resolve_rename(uri, decl_line, col)
+            .expect("rename of AAlpha::Reset");
+        let lines = lines_of(&res.occurrences);
+        let a_call = line_of(TWO_CLASSES, "A.Reset();");
+        let mut expected = vec![decl_line, a_call];
+        expected.sort();
+        assert_eq!(lines, expected, "occurrences: {:?}", res.occurrences);
+        for occ in &res.occurrences {
+            let text = TWO_CLASSES
+                .lines()
+                .nth(occ.span.start.line as usize)
+                .unwrap();
+            assert!(
+                !text.contains("B.Reset") && !text.contains("Other.Reset"),
+                "unrelated call renamed: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn rename_call_site_infers_receiver_type() {
+        let mut db = TypeDatabase::new();
+        let uri = "file:///Script/TwoClasses.as";
+        db.update_document(uri, "/Script/TwoClasses.as", TWO_CLASSES.into());
+        let call_line = line_of(TWO_CLASSES, "A.Reset();");
+        let col = TWO_CLASSES
+            .lines()
+            .nth(call_line as usize)
+            .unwrap()
+            .find("Reset")
+            .unwrap() as u32
+            + 2;
+        let res = db
+            .resolve_rename(uri, call_line, col)
+            .expect("rename via call site");
+        let lines = lines_of(&res.occurrences);
+        let a_decl = line_of(TWO_CLASSES, "void Reset()");
+        let mut expected = vec![a_decl, call_line];
+        expected.sort();
+        assert_eq!(lines, expected);
+    }
+
+    #[test]
+    fn rename_property_in_one_class_keeps_other_class_property() {
+        let mut db = TypeDatabase::new();
+        let uri = "file:///Script/TwoClasses.as";
+        db.update_document(uri, "/Script/TwoClasses.as", TWO_CLASSES.into());
+        let a_value_use = TWO_CLASSES
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.trim() == "Value = 0;")
+            .unwrap()
+            .0 as u32;
+        let col = TWO_CLASSES
+            .lines()
+            .nth(a_value_use as usize)
+            .unwrap()
+            .find("Value")
+            .unwrap() as u32
+            + 1;
+        let res = db
+            .resolve_rename(uri, a_value_use, col)
+            .expect("rename of AAlpha.Value");
+        let lines = lines_of(&res.occurrences);
+        let a_decl = line_of(TWO_CLASSES, "int32 Value = 0;");
+        let a_assign = line_of(TWO_CLASSES, "A.Value = 4;");
+        let mut expected = vec![a_decl, a_value_use, a_assign];
+        expected.sort();
+        assert_eq!(lines, expected, "occurrences: {:?}", res.occurrences);
+        for occ in &res.occurrences {
+            let text = TWO_CLASSES
+                .lines()
+                .nth(occ.span.start.line as usize)
+                .unwrap();
+            assert!(
+                !text.contains("B.Value") && !text.contains("Other.Value"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn rename_local_variable_stays_inside_its_function() {
+        let src = r#"void First(int Count)
+{
+    int Total = Count;
+    Total += 1;
+}
+
+void Second()
+{
+    int Total = 5;
+    Total += 2;
+}
+"#;
+        let mut db = TypeDatabase::new();
+        let uri = "file:///Script/Locals.as";
+        db.update_document(uri, "/Script/Locals.as", src.into());
+        let decl_line = line_of(src, "int Total = Count;");
+        let col = src
+            .lines()
+            .nth(decl_line as usize)
+            .unwrap()
+            .find("Total")
+            .unwrap() as u32
+            + 1;
+        let res = db
+            .resolve_rename(uri, decl_line, col)
+            .expect("local rename");
+        let first_use = line_of(src, "Total += 1;");
+        assert_eq!(lines_of(&res.occurrences), vec![decl_line, first_use]);
+        let param_line = line_of(src, "void First(int Count)");
+        let col = src
+            .lines()
+            .nth(param_line as usize)
+            .unwrap()
+            .find("Count")
+            .unwrap() as u32
+            + 1;
+        let res = db
+            .resolve_rename(uri, param_line, col)
+            .expect("param rename");
+        let mut expected = vec![param_line, line_of(src, "int Total = Count;")];
+        expected.sort();
+        assert_eq!(lines_of(&res.occurrences), expected);
+    }
+
+    #[test]
+    fn rename_inherited_member_covers_family_only() {
+        let mut db = TypeDatabase::new();
+        let uri = "file:///Script/Inherit.as";
+        db.update_document(uri, "/Script/Inherit.as", INHERITANCE.into());
+        let decl = line_of(INHERITANCE, "int Count = 0;");
+        let col = INHERITANCE
+            .lines()
+            .nth(decl as usize)
+            .unwrap()
+            .find("Count")
+            .unwrap() as u32
+            + 1;
+        let res = db
+            .resolve_rename(uri, decl, col)
+            .expect("rename of ABase.Count");
+        let lines = lines_of(&res.occurrences);
+        let tick_line = line_of(INHERITANCE, "Count = Count + 1;");
+        let derived_line = line_of(INHERITANCE, "Count = 2;");
+        let mut expected = vec![decl, tick_line, tick_line, derived_line];
+        expected.sort();
+        assert_eq!(lines, expected, "occurrences: {:?}", res.occurrences);
+    }
+
+    #[test]
+    fn rename_method_in_derived_does_not_touch_base_or_other_classes() {
+        let mut db = TypeDatabase::new();
+        let uri = "file:///Script/Inherit.as";
+        db.update_document(uri, "/Script/Inherit.as", INHERITANCE.into());
+        let decl = line_of(INHERITANCE, "void Tick()");
+        let col = INHERITANCE
+            .lines()
+            .nth(decl as usize)
+            .unwrap()
+            .find("Tick")
+            .unwrap() as u32
+            + 1;
+        let res = db
+            .resolve_rename(uri, decl, col)
+            .expect("rename of ABase.Tick");
+        let lines = lines_of(&res.occurrences);
+        let mut expected = vec![
+            decl,
+            line_of(INHERITANCE, "Tick();"),
+            line_of(INHERITANCE, "D.Tick();"),
+            line_of(INHERITANCE, "B.Tick();"),
+        ];
+        expected.sort();
+        assert_eq!(
+            lines, expected,
+            "inherited method must include derived access: {:?}",
+            res.occurrences
+        );
+    }
+
+    #[test]
+    fn rename_enum_value_only_touches_qualified_occurrences() {
+        let src = r#"enum EMode
+{
+    Off,
+    On,
+}
+
+void UseMode()
+{
+    EMode M = EMode::On;
+    EMode N = EMode.On;
+    int Unrelated = On;
+}
+"#;
+        let mut db = TypeDatabase::new();
+        let uri = "file:///Script/Mode.as";
+        db.update_document(uri, "/Script/Mode.as", src.into());
+        let line = line_of(src, "EMode M = EMode::On;");
+        let col = src
+            .lines()
+            .nth(line as usize)
+            .unwrap()
+            .find("::On")
+            .unwrap() as u32
+            + 3;
+        let res = db
+            .resolve_rename(uri, line, col)
+            .expect("rename of EMode::On");
+        let lines = lines_of(&res.occurrences);
+        assert!(lines.contains(&line_of(src, "    On,")));
+        assert!(lines.contains(&line));
+        assert!(lines.contains(&line_of(src, "EMode N = EMode.On;")));
+        assert!(!lines.contains(&line_of(src, "int Unrelated = On;")));
+    }
+
+    #[test]
+    fn rename_rejects_unreal_reflection_members() {
+        let mut db = TypeDatabase::new();
+        db.ingest_unreal_database(&serde_json::json!({
+            "UMyComp": {
+                "inherits": "UActorComponent",
+                "methods": [{"name": "FireWeapon", "return": "void"}]
+            }
+        }));
+        let src = r#"UCLASS()
+class AHero : AActor
+{
+    void Shoot()
+    {
+        C.FireWeapon();
+    }
+}
+"#;
+        let uri = "file:///Script/Hero.as";
+        db.update_document(uri, "/Script/Hero.as", src.into());
+        let line = line_of(src, "C.FireWeapon();");
+        let col = src
+            .lines()
+            .nth(line as usize)
+            .unwrap()
+            .find("FireWeapon")
+            .unwrap() as u32
+            + 2;
+        assert!(db.resolve_rename(uri, line, col).is_none());
     }
 }

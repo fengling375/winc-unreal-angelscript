@@ -460,13 +460,45 @@ fn skip_balanced(tokens: &[Tok], mut idx: usize, open: char, close: char) -> usi
         }
         idx += 1;
     }
-    idx
+    // Unclosed delimiter (truncated input): end just past the last token instead of one
+    // past the slice, so callers clamping with `end - 1` never see a terminator that is
+    // not there.
+    tokens.len().min(idx.max(1))
+}
+
+/// Tokens strictly inside an unclosed `open`..`close` region whose opening token is at
+/// `open_idx`, i.e. `tokens[open_idx + 1..inner_end]`. For a closed group `inner_end` is
+/// the closing delimiter, otherwise it is the end of the scanned region, so slices never
+/// include the closing delimiter and never dangle past the end of the token list.
+fn group_inner_end(group_end: usize, open_idx: usize) -> usize {
+    if group_end > open_idx + 1 {
+        group_end - 1
+    } else {
+        open_idx + 1
+    }
+}
+
+/// True when the balanced group starting at `open_idx` was closed (its end token is the
+/// matching closing delimiter), as opposed to running into the end of the input.
+fn group_closed(
+    tokens: &[Tok],
+    open_idx: usize,
+    open: char,
+    close: char,
+    group_end: usize,
+) -> bool {
+    group_end > open_idx
+        && group_end <= tokens.len()
+        && tokens[group_end - 1].kind == TokKind::Punct(close)
+        && tokens[open_idx].kind == TokKind::Punct(open)
 }
 
 fn capture_macro_spec(tokens: &[Tok], idx: usize) -> (Option<String>, usize) {
     if idx + 1 < tokens.len() && tokens[idx + 1].kind == TokKind::Punct('(') {
         let end = skip_balanced(tokens, idx + 1, '(', ')');
-        let inner = tokens[idx + 2..end.saturating_sub(1)]
+        let inner_end = group_inner_end(end, idx + 1);
+        let inner_start = (idx + 2).min(inner_end);
+        let inner = tokens[inner_start..inner_end]
             .iter()
             .map(|t| t.text.as_str())
             .collect::<Vec<_>>()
@@ -619,12 +651,14 @@ fn try_parse_default_or_access_decl(
     };
     let end_idx = if scan < body_end && tokens[scan].kind == TokKind::Punct('{') {
         skip_balanced(tokens, scan, '{', '}')
-    } else if scan < body_end && tokens[scan].kind == TokKind::Punct(';') {
-        scan + 1
     } else {
         scan
     };
-    let end_span = tokens[end_idx.saturating_sub(1).min(body_end - 1)].span.end;
+    let last_idx = end_idx.saturating_sub(1).min(body_end - 1);
+    if last_idx < i || last_idx >= tokens.len() {
+        return None;
+    }
+    let end_span = tokens[last_idx].span.end;
     Some((
         ParsedProperty {
             name: name_tok.text.clone(),
@@ -750,6 +784,18 @@ fn parse_member_block(
             && tokens[pp - 1].kind == TokKind::Ident
         {
             let paren_end = skip_balanced(tokens, pp, '(', ')');
+            let paren_inner_end = group_inner_end(paren_end, pp);
+            let paren_closed = group_closed(tokens, pp, '(', ')', paren_end);
+            // A `(` that runs to the end of the input has no closing `)`; it is not a
+            // declaration at all (e.g. a truncated `UCLASS(` at EOF).
+            if !paren_closed {
+                let next_i = (pp + 1).max(stmt_start + 1);
+                i = next_i.min(body_end);
+                if i <= stmt_start {
+                    i = stmt_start + 1;
+                }
+                continue;
+            }
             let name_tok = &tokens[pp - 1];
             let mut ret_tokens: Vec<Tok> = Vec::new();
             let mut is_mixin = false;
@@ -767,7 +813,7 @@ fn parse_member_block(
             } else {
                 join_type_tokens(&ret_tokens)
             };
-            let params = parse_params(&tokens[pp + 1..paren_end.saturating_sub(1)]);
+            let params = parse_params(&tokens[pp + 1..paren_inner_end]);
             let post = &tokens[paren_end..scan.min(body_end)];
             let is_const = post.iter().any(|t| t.text == "const");
             let is_override = post.iter().any(|t| t.text == "override");
@@ -779,7 +825,11 @@ fn parse_member_block(
             } else {
                 scan
             };
-            let end_span = tokens[end_idx.saturating_sub(1).min(body_end - 1)].span.end;
+            let last_idx = end_idx.saturating_sub(1).min(body_end - 1);
+            let end_span = tokens
+                .get(last_idx)
+                .map(|t| t.span.end)
+                .unwrap_or(name_tok.span.end);
 
             methods.push(ParsedMethod {
                 name: name_tok.text.clone(),
@@ -833,6 +883,11 @@ fn parse_member_block(
             let type_name = join_type_tokens(&filtered[..filtered.len() - 1]);
             if !type_name.is_empty() && !matches!(name_tok.text.as_str(), "return" | "if" | "else")
             {
+                let last_idx = end_idx.saturating_sub(1).min(body_end - 1);
+                let end_span = tokens
+                    .get(last_idx)
+                    .map(|t| t.span.end)
+                    .unwrap_or(name_tok.span.end);
                 properties.push(ParsedProperty {
                     name: name_tok.text.clone(),
                     type_name,
@@ -840,7 +895,7 @@ fn parse_member_block(
                     doc,
                     span: Span {
                         start: tokens[stmt_start].span.start,
-                        end: tokens[end_idx.saturating_sub(1).min(body_end - 1)].span.end,
+                        end: end_span,
                     },
                     name_span: name_tok.span,
                 });
@@ -928,6 +983,13 @@ fn parse_scope(
                     Some(p) => format!("{p}::{}", name_tok.text),
                     None => name_tok.text.clone(),
                 };
+                let ns_end_token = block_end.saturating_sub(1).min(end - 1).max(i);
+                let inner_start = (j + 1).min(end);
+                let inner_end = if block_end > j + 1 && block_end <= end {
+                    block_end - 1
+                } else {
+                    inner_start
+                };
                 module.types.push(ParsedType {
                     name: full_ns.clone(),
                     kind: TypeKind::Namespace,
@@ -937,7 +999,7 @@ fn parse_scope(
                     doc: find_doc_above(comments, tok.span.start.line),
                     span: Span {
                         start: tok.span.start,
-                        end: tokens[block_end.saturating_sub(1).min(end - 1)].span.end,
+                        end: tokens[ns_end_token].span.end,
                     },
                     name_span: name_tok.span,
                     properties: Vec::new(),
@@ -946,8 +1008,8 @@ fn parse_scope(
                 });
                 parse_scope(
                     tokens,
-                    j + 1,
-                    block_end.saturating_sub(1),
+                    inner_start,
+                    inner_end,
                     comments,
                     Some(&full_ns),
                     module,
@@ -1013,17 +1075,22 @@ fn parse_scope(
 
             if j < end && tokens[j].kind == TokKind::Punct('{') {
                 let block_end = skip_balanced(tokens, j, '{', '}');
+                let inner_start = (j + 1).min(end);
+                let inner_end = if block_end > j + 1 && block_end <= end {
+                    block_end - 1
+                } else {
+                    inner_start
+                };
                 let mut properties = Vec::new();
                 let mut methods = Vec::new();
                 let mut enum_values = Vec::new();
 
                 if kind == TypeKind::Enum {
-                    let mut k = j + 1;
-                    let inner_end = block_end.saturating_sub(1);
+                    let mut k = inner_start;
                     while k < inner_end {
                         if matches!(tokens[k].kind, TokKind::Macro(_)) {
                             let (_, nxt) = capture_macro_spec(tokens, k);
-                            k = nxt;
+                            k = nxt.max(k + 1);
                             continue;
                         }
                         if tokens[k].kind == TokKind::Ident {
@@ -1042,8 +1109,8 @@ fn parse_scope(
                 } else {
                     parse_member_block(
                         tokens,
-                        j + 1,
-                        block_end.saturating_sub(1),
+                        inner_start,
+                        inner_end,
                         comments,
                         &mut properties,
                         &mut methods,
@@ -1054,6 +1121,7 @@ fn parse_scope(
                 if next_i < end && tokens[next_i].kind == TokKind::Punct(';') {
                     next_i += 1;
                 }
+                let type_end_token = next_i.saturating_sub(1).min(end - 1).max(i);
                 module.types.push(ParsedType {
                     name: name_tok.text.clone(),
                     kind,
@@ -1063,7 +1131,7 @@ fn parse_scope(
                     doc,
                     span: Span {
                         start: tok.span.start,
-                        end: tokens[next_i.saturating_sub(1).min(end - 1)].span.end,
+                        end: tokens[type_end_token].span.end,
                     },
                     name_span: name_tok.span,
                     properties,
@@ -1303,8 +1371,12 @@ pub fn word_context_at(src: &str, line: u32, col: u32) -> (String, Option<String
         start -= 1;
     }
     let mut end = c;
-    while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
-        end += 1;
+    if c >= chars.len() || !(chars[c].is_ascii_alphanumeric() || chars[c] == '_') {
+        // Cursor at / past the end of the word: keep the word start..c.
+    } else {
+        while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+            end += 1;
+        }
     }
     let word: String = chars[start..end].iter().collect();
 
@@ -1368,6 +1440,74 @@ pub fn word_context_at(src: &str, line: u32, col: u32) -> (String, Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_constructs_at_eof_never_panic() {
+        let cases = [
+            "",
+            "UCLASS(",
+            "\nUCLASS(",
+            "UCLASS(\n",
+            "UCLASS(",
+            "USTRUCT(",
+            "UENUM(",
+            "UPROPERTY(EditAnywhere",
+            "UFUNCTION(BlueprintCallable, Category = \"Hero",
+            "UMETA(",
+            "class Foo {",
+            "class Foo {\n    UPROPERTY(",
+            "struct FBar : public FBase {",
+            "enum EBaz {",
+            "\"",
+            "\"unterminated",
+            "'",
+            "/*",
+            "// trailing comment",
+            "#define X",
+            "#",
+            "void Foo(",
+            "void Foo(int A, ",
+            "class A : B : C",
+            "namespace N {",
+            "namespace {",
+            "UCLASS() class A { void M() { if ( ) { }",
+            "UCLASS() class A { void M() { A.",
+            "UCLASS() class A {",
+            "UCLASS() class A\n{\n    void M(\n",
+            "UCLASS() class A { void M() { \"",
+            "(){ ",
+            "((((((",
+            "[[[[[",
+            "<<<<<<",
+            ">>>>>>",
+            "default",
+            "default UHealthComponent",
+            "default (",
+            "UPROPERTY(EditAnywhere, meta=(ClampMin = \"0",
+            "    UPROPERTY(",
+            "}",
+            ")]};",
+            "UCLASS()\nclass A\n{\n    void M()\n    {\n        int X = 1;\n",
+        ];
+        for src in cases {
+            // Must never panic on malformed / truncated input.
+            let m = parse_module("file:///Broken.as", "/Broken.as", src);
+            let _ = m.identifiers.len();
+            let _ = m.types.len();
+            let _ = m.functions.len();
+        }
+    }
+
+    #[test]
+    fn unclosed_delimiters_still_report_diagnostics() {
+        for src in ["UCLASS(", "class Foo {", "UPROPERTY(EditAnywhere", "\""] {
+            let m = parse_module("file:///Broken.as", "/Broken.as", src);
+            assert!(
+                !m.diagnostics.is_empty(),
+                "expected a diagnostic for {src:?}, got none"
+            );
+        }
+    }
 
     #[test]
     fn parses_uclass_ustruct_uenum_mixin_and_diagnostics() {

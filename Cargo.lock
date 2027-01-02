@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "winc-unreal-as"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde_json",
  "walkdir",

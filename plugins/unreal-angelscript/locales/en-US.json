@@ -1,6 +1,8 @@
 {
   "plugin.name": "Unreal AngelScript",
   "plugin.description": "Pure-Rust Unreal Engine AngelScript support: syntax highlighting, built-in LSP & DAP debugger over port 27099, UE connection status, and native API explorer.",
+  "setting.serverPath.title": "winc-unreal-as Binary Path",
+  "setting.serverPath.description": "Path to the winc-unreal-as binary. Leave empty to auto-resolve Winc's verified .winc-bin binary (set manually for portable or dev installs).",
   "setting.unrealHost.title": "Unreal Editor Host",
   "setting.unrealHost.description": "Hostname or IP address of the running Unreal Engine AngelScript server.",
   "setting.unrealPort.title": "Unreal Editor Port",

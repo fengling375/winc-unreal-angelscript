@@ -5,7 +5,7 @@
   "license": "LicenseRef-MITNC-1.1",
   "id": "fengling.unreal-angelscript",
   "name": "%plugin.name%",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "winc": ">=0.4.0",
   "description": "%plugin.description%",
   "categories": [
@@ -24,14 +24,9 @@
       "command": "${plugin:dir}/.winc-bin/winc-unreal-as.exe"
     },
     {
-      "kind": "process",
-      "command": "winc-unreal-as"
-    },
-    {
       "kind": "file",
       "scope": "all"
-    },
-    "commands"
+    }
   ],
   "problemPatterns": {
     "angelscript": [
@@ -103,6 +98,20 @@
     ],
     "settings": [
       {
+        "key": "serverPath",
+        "title": "%setting.serverPath.title%",
+        "description": "%setting.serverPath.description%",
+        "type": "choice",
+        "default": "",
+        "discover": {
+          "browse": "file",
+          "auto": {
+            "macos": "~/Library/Application Support/winc/plugins/fengling.unreal-angelscript/.winc-bin/winc-unreal-as",
+            "windows": "~/AppData/Roaming/winc/plugins/fengling.unreal-angelscript/.winc-bin/winc-unreal-as.exe"
+          }
+        }
+      },
+      {
         "key": "unrealHost",
         "title": "%setting.unrealHost.title%",
         "description": "%setting.unrealHost.description%",
@@ -120,14 +129,11 @@
     "languageServers": [
       {
         "language": "angelscript",
-        "command": "winc-unreal-as",
-        "args": [
-          "lsp",
-          "--host",
-          "${setting:unrealHost}",
-          "--port",
-          "${setting:unrealPort}"
+        "platforms": [
+          "macos",
+          "windows"
         ],
+        "command": "${setting:serverPath} lsp --host ${setting:unrealHost} --port ${setting:unrealPort}",
         "versionArgs": [
           "--version"
         ],
@@ -150,12 +156,8 @@
         "type": "angelscript",
         "language": "angelscript",
         "commands": [
-          "winc-unreal-as dap"
-        ],
-        "arguments": {
-          "hostname": "${setting:unrealHost}",
-          "port": "${setting:unrealPort}"
-        }
+          "${setting:serverPath} dap --host ${setting:unrealHost} --port ${setting:unrealPort}"
+        ]
       }
     ],
     "pages": [

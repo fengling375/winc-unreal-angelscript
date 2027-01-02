@@ -1,6 +1,8 @@
 {
   "plugin.name": "Unreal AngelScript",
   "plugin.description": "纯 Rust 打造的 Unreal Engine AngelScript 一体化插件：原生语法高亮、内嵌零依赖 LSP 与 DAP 调试器（27099 协议）、UE 连接状态栏与原生 API 浏览器。",
+  "setting.serverPath.title": "winc-unreal-as 可执行文件路径",
+  "setting.serverPath.description": "winc-unreal-as 程序路径。留空时自动指向 Winc 下载并校验过的 .winc-bin 内置程序（便携版或开发态可手动选择）。",
   "setting.unrealHost.title": "Unreal Editor 主机地址",
   "setting.unrealHost.description": "运行中的 Unreal Engine AngelScript 服务端主机名或 IP 地址。",
   "setting.unrealPort.title": "Unreal Editor 端口",

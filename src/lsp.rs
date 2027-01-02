@@ -273,72 +273,87 @@ fn unreal_bridge_loop(
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let addr = format!("{host}:{port}");
+    let socket = addr
+        .parse()
+        .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    // Reconnect backoff: 500 ms, doubling up to 5 s. It grows whenever a connection fails or
+    // closes without delivering any message, and resets as soon as a server message arrives.
+    let mut backoff = BRIDGE_BACKOFF_MIN;
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-        match TcpStream::connect_timeout(
-            &addr
-                .parse()
-                .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], port))),
-            Duration::from_secs(2),
-        ) {
-            Ok(mut stream) => {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-                if let Ok(mut st) = state.lock() {
-                    st.db.unreal_connected = true;
+        let mut received_message = false;
+        if let Ok(mut stream) = TcpStream::connect_timeout(&socket, Duration::from_secs(2)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            if let Ok(mut st) = state.lock() {
+                st.db.unreal_connected = true;
+            }
+            // A live server that stays connected without closing is polled; the backoff
+            // resets so the next reconnect after a future drop starts at the minimum.
+            backoff = BRIDGE_BACKOFF_MIN;
+            let _ = stream.write_all(&build_request_debug_database());
+            let mut decoder = FrameDecoder::default();
+            let mut buf = [0u8; 16384];
+            // Real UE-AS streams thousands of `DebugDatabase` chunks followed by
+            // `DebugDatabaseFinished`. Accumulate all chunks in memory and flush the
+            // merged JSON map once (on `DebugDatabaseFinished`, idle timeout, or EOF)
+            // so later chunks never overwrite earlier ones in `.ue-db.json`.
+            let mut accumulated_db = serde_json::Map::new();
+            let mut cache_dirty = false;
+            let flush_cache = |accumulated: &serde_json::Map<String, Value>, dirty: &mut bool| {
+                if !*dirty || accumulated.is_empty() {
+                    return;
                 }
-                let _ = stream.write_all(&build_request_debug_database());
-                let mut decoder = FrameDecoder::default();
-                let mut buf = [0u8; 16384];
-                // Real UE-AS streams thousands of `DebugDatabase` chunks followed by
-                // `DebugDatabaseFinished`. Accumulate all chunks in memory and flush the
-                // merged JSON map once (on `DebugDatabaseFinished`, idle timeout, or EOF)
-                // so later chunks never overwrite earlier ones in `.ue-db.json`.
-                let mut accumulated_db = serde_json::Map::new();
-                let mut cache_dirty = false;
-                let flush_cache = |accumulated: &serde_json::Map<String, Value>,
-                                   dirty: &mut bool| {
-                    if !*dirty || accumulated.is_empty() {
-                        return;
-                    }
-                    let root = state.lock().ok().map(|st| st.workspace_root.clone());
-                    if let Some(root) = root {
-                        let _ = TypeDatabase::save_unreal_database_cache(
-                            root.as_deref(),
-                            &Value::Object(accumulated.clone()),
-                        );
-                    }
-                    *dirty = false;
-                };
+                let root = state.lock().ok().map(|st| st.workspace_root.clone());
+                if let Some(root) = root {
+                    let _ = TypeDatabase::save_unreal_database_cache(
+                        root.as_deref(),
+                        &Value::Object(accumulated.clone()),
+                    );
+                }
+                *dirty = false;
+            };
 
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    match io::Read::read(&mut stream, &mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            for msg in decoder.push(&buf[..n]) {
-                                match msg.msg_type() {
-                                    Some(MessageType::DebugDatabaseSettings) => {
-                                        accumulated_db.clear();
-                                        cache_dirty = false;
-                                    }
-                                    Some(MessageType::DebugDatabase) => {
-                                        if let Some(val) = parse_debug_database_json(&msg) {
-                                            if let Ok(mut st) = state.lock() {
-                                                st.db.ingest_unreal_database(&val);
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                match io::Read::read(&mut stream, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let messages = decoder.push(&buf[..n]);
+                        if !messages.is_empty() {
+                            received_message = true;
+                        }
+                        for msg in messages {
+                            match msg.msg_type() {
+                                Some(MessageType::DebugDatabaseSettings) => {
+                                    accumulated_db.clear();
+                                    cache_dirty = false;
+                                }
+                                Some(MessageType::DebugDatabase) => {
+                                    if let Some(val) = parse_debug_database_json(&msg) {
+                                        if let Ok(mut st) = state.lock() {
+                                            st.db.ingest_unreal_database(&val);
+                                        }
+                                        if let Value::Object(map) = val {
+                                            for (k, v) in map {
+                                                accumulated_db.insert(k, v);
                                             }
-                                            if let Value::Object(map) = val {
-                                                for (k, v) in map {
-                                                    accumulated_db.insert(k, v);
-                                                }
-                                                cache_dirty = true;
-                                            }
+                                            cache_dirty = true;
                                         }
                                     }
-                                    Some(MessageType::DebugDatabaseFinished) => {
-                                        flush_cache(&accumulated_db, &mut cache_dirty);
-                                    }
-                                    Some(MessageType::Diagnostics) => {
-                                        if let Some(pkt) = parse_diagnostics(&msg) {
-                                            let uri = path_to_uri(&pkt.local_path);
-                                            let ue_diags: Vec<Value> = pkt
+                                }
+                                Some(MessageType::DebugDatabaseFinished) => {
+                                    flush_cache(&accumulated_db, &mut cache_dirty);
+                                }
+                                Some(MessageType::Diagnostics) => {
+                                    if let Some(pkt) = parse_diagnostics(&msg) {
+                                        // Unreal Editor reports absolute local paths. A path
+                                        // that is not a plain local file (UNC / network,
+                                        // `..` traversal, device path, NUL) is dropped so a
+                                        // hostile or misconfigured server cannot make Winc
+                                        // open or probe arbitrary locations.
+                                        let Some(uri) = diagnostic_path_to_uri(&pkt.local_path)
+                                        else {
+                                            continue;
+                                        };
+                                        let ue_diags: Vec<Value> = pkt
                                                 .items
                                                 .into_iter()
                                                 .map(|d| {
@@ -361,47 +376,109 @@ fn unreal_bridge_loop(
                                                     })
                                                 })
                                                 .collect();
-                                            let merged = if let Ok(mut st) = state.lock() {
-                                                st.unreal_diagnostics.insert(uri.clone(), ue_diags);
-                                                st.combined_diagnostics(&uri)
-                                            } else {
-                                                Vec::new()
-                                            };
-                                            publish_diagnostics(&out, &uri, merged);
-                                        }
+                                        let merged = if let Ok(mut st) = state.lock() {
+                                            st.unreal_diagnostics.insert(uri.clone(), ue_diags);
+                                            st.combined_diagnostics(&uri)
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        publish_diagnostics(&out, &uri, merged);
                                     }
-                                    _ => {}
                                 }
+                                _ => {}
                             }
                         }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                            ) =>
-                        {
-                            flush_cache(&accumulated_db, &mut cache_dirty);
-                            continue;
-                        }
-                        Err(_) => break,
                     }
-                }
-                flush_cache(&accumulated_db, &mut cache_dirty);
-                let _ = stream.write_all(&build_disconnect());
-                if let Ok(mut st) = state.lock() {
-                    st.db.unreal_connected = false;
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        flush_cache(&accumulated_db, &mut cache_dirty);
+                        continue;
+                    }
+                    Err(_) => break,
                 }
             }
-            Err(_) => {
-                for _ in 0..10 {
-                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(500));
-                }
+            flush_cache(&accumulated_db, &mut cache_dirty);
+            let _ = stream.write_all(&build_disconnect());
+            if let Ok(mut st) = state.lock() {
+                st.db.unreal_connected = false;
             }
         }
+        if received_message {
+            backoff = BRIDGE_BACKOFF_MIN;
+        }
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        // Always pause before reconnecting, including when the server accepted the connection
+        // and closed it immediately: otherwise a server that closes right away would make the
+        // bridge spin in a tight reconnect loop.
+        if !sleep_unless_stopped(&stop, backoff) {
+            return;
+        }
+        backoff = (backoff * 2).min(BRIDGE_BACKOFF_MAX);
     }
+}
+
+/// Initial and maximal pause between Unreal Editor reconnect attempts.
+const BRIDGE_BACKOFF_MIN: Duration = Duration::from_millis(500);
+const BRIDGE_BACKOFF_MAX: Duration = Duration::from_millis(5_000);
+
+/// Sleeps for `duration` in small steps, returning `false` early when `stop` is set.
+fn sleep_unless_stopped(stop: &std::sync::atomic::AtomicBool, duration: Duration) -> bool {
+    let step = Duration::from_millis(50);
+    let mut left = duration;
+    while !left.is_zero() {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let step_now = left.min(step);
+        thread::sleep(step_now);
+        left -= step_now;
+    }
+    !stop.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// True when a path reported by the Unreal Editor diagnostics stream is unsafe to turn into a
+/// document URI: Windows UNC / device paths, POSIX `//host/share` network paths, NUL bytes and
+/// `..` traversal components are rejected. Relative paths are resolved against the workspace
+/// root so `local_path` can never be interpreted relative to the language server's own cwd.
+fn is_unsafe_diagnostic_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\0') {
+        return true;
+    }
+    if raw.starts_with("\\\\") || raw.starts_with("//") || raw.starts_with("\\/") {
+        return true;
+    }
+    let normalized = raw.replace('\\', "/");
+    if normalized.starts_with("//") {
+        return true;
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (normalized.len() == 2 || bytes[2] != b'/')
+    {
+        return true;
+    }
+    normalized.split('/').any(|part| part == "..")
+}
+
+/// Maps a `Diagnostics` `local_path` from Unreal Editor to a file URI, or `None` when the path
+/// is unsafe (see [`is_unsafe_diagnostic_path`]).
+fn diagnostic_path_to_uri(raw: &str) -> Option<String> {
+    if is_unsafe_diagnostic_path(raw) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(path_to_uri(trimmed))
 }
 
 fn publish_diagnostics(out: &SharedOut, uri: &str, diags: Vec<Value>) {
@@ -839,18 +916,23 @@ fn handle_prepare_rename(state: &Arc<Mutex<LspState>>, params: &Value) -> Value 
     let Ok(st) = state.lock() else {
         return Value::Null;
     };
-    let Some(m) = st.db.modules.get(&uri) else {
+    // Only identifiers that resolve to a unique script symbol can be renamed. Unreal C++
+    // reflection members and unknown names return `null`.
+    let Some(resolution) = st.db.resolve_rename(&uri, line, col) else {
         return Value::Null;
     };
-    for occ in &m.identifiers {
-        if occ.span.start.line == line && col >= occ.span.start.col && col <= occ.span.end.col {
-            return json!({
-                "range": span_to_lsp(occ.span),
-                "placeholder": occ.text
-            });
-        }
-    }
-    Value::Null
+    let Some(occ) = resolution.occurrences.iter().find(|o| {
+        o.uri == uri
+            && o.span.start.line == line
+            && col >= o.span.start.col
+            && col <= o.span.end.col
+    }) else {
+        return Value::Null;
+    };
+    json!({
+        "range": span_to_lsp(occ.span),
+        "placeholder": resolution.word
+    })
 }
 
 fn handle_rename(state: &Arc<Mutex<LspState>>, params: &Value) -> Value {
@@ -863,17 +945,15 @@ fn handle_rename(state: &Arc<Mutex<LspState>>, params: &Value) -> Value {
     let Ok(st) = state.lock() else {
         return Value::Null;
     };
-    let Some(src) = st.db.sources.get(&uri) else {
-        return Value::Null;
+    let Some(resolution) = st.db.resolve_rename(&uri, line, col) else {
+        // Not a uniquely attributable script symbol: return no edits rather than renaming
+        // unrelated identifiers with the same name.
+        return json!({ "changes": {} });
     };
-    let (word, _, _) = word_context_at(src, line, col);
-    if word.is_empty() {
-        return Value::Null;
-    }
     let mut changes: HashMap<String, Vec<Value>> = HashMap::new();
-    for loc in st.db.find_references(&word) {
-        changes.entry(loc.uri).or_default().push(json!({
-            "range": span_to_lsp(loc.span),
+    for occ in resolution.occurrences {
+        changes.entry(occ.uri).or_default().push(json!({
+            "range": span_to_lsp(occ.span),
             "newText": new_name
         }));
     }
@@ -1019,6 +1099,84 @@ pub(crate) mod tests {
 
     fn root_uri(dir: &Path) -> String {
         format!("file://{}", dir.to_string_lossy())
+    }
+
+    #[test]
+    fn bridge_backs_off_when_server_closes_immediately() {
+        let _lock = lock_cache_env();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_bg = Arc::clone(&accepted);
+        let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_server_bg = Arc::clone(&stop_server);
+        let server = thread::spawn(move || {
+            listener
+                .set_nonblocking(true)
+                .expect("non-blocking listener");
+            while !stop_server_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        accepted_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        // Close immediately: the bridge must not spin reconnecting.
+                        drop(stream);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let state = Arc::new(Mutex::new(LspState::new()));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out = SharedOut::new(Out {
+            bytes: Arc::new(Mutex::new(Vec::new())),
+        });
+        let bridge = {
+            let state = Arc::clone(&state);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || unreal_bridge_loop("127.0.0.1", port, state, out, stop))
+        };
+
+        thread::sleep(Duration::from_millis(600));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        stop_server.store(true, std::sync::atomic::Ordering::Relaxed);
+        bridge.join().unwrap();
+        let _ = server.join();
+
+        let count = accepted.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            count <= 3,
+            "bridge spun reconnecting to an immediately-closing server: {count} connections in 600 ms"
+        );
+    }
+
+    #[test]
+    fn diagnostic_paths_reject_network_and_traversal() {
+        for raw in [
+            "\\\\192.168.1.10\\share\\Hero.as",
+            "//evil/share/Hero.as",
+            "\\\\?\\UNC\\host\\share\\a.as",
+            "\\\\?\\C:\\Windows\\win.ini",
+            "\\\\.\\pipe\\x",
+            "../../etc/passwd",
+            "/Game/Script/../../etc/passwd",
+            "C:relative\\Hero.as",
+            "/Script/\0Hero.as",
+            "",
+        ] {
+            assert!(
+                is_unsafe_diagnostic_path(raw),
+                "expected unsafe diagnostic path: {raw:?}"
+            );
+            assert!(diagnostic_path_to_uri(raw).is_none());
+        }
+        assert_eq!(
+            diagnostic_path_to_uri("/Game/Script/Hero.as").as_deref(),
+            Some("file:///Game/Script/Hero.as")
+        );
     }
 
     #[test]

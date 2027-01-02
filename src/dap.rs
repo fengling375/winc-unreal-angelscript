@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufReader, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -86,26 +86,204 @@ impl Default for PendingChannels {
     }
 }
 
-pub fn run_dap() -> io::Result<()> {
+/// Runs the stdio DAP server. `default_host` / `default_port` are the Unreal AngelScript
+/// debug server used when a `launch` / `attach` request does not give its own `hostname` /
+/// `port` (normally taken from the `--host` / `--port` command line arguments, which Winc
+/// fills in from the `unrealHost` / `unrealPort` settings).
+pub fn run_dap(default_host: String, default_port: u16) -> io::Result<()> {
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let out = Arc::new(DapOut::new(io::stdout()));
-    run_dap_io(&mut reader, out)
+    run_dap_io(&mut reader, out, default_host, default_port)
 }
 
 pub fn run_dap_with_writer<R: io::BufRead, W: Write + Send + 'static>(
     reader: &mut R,
     writer: W,
+    default_host: String,
+    default_port: u16,
 ) -> io::Result<()> {
-    run_dap_io(reader, Arc::new(DapOut::new(writer)))
+    run_dap_io(
+        reader,
+        Arc::new(DapOut::new(writer)),
+        default_host,
+        default_port,
+    )
 }
 
-fn run_dap_io<R: io::BufRead>(reader: &mut R, out: Arc<DapOut>) -> io::Result<()> {
+/// Picks the debug server address for a `launch` / `attach` request: a non-empty, non-template
+/// `hostname` / positive `port` from the request's `arguments` wins, otherwise the CLI default
+/// is used.
+fn resolve_debug_target(args: &Value, default_host: &str, default_port: u16) -> (String, u16) {
+    let host = args
+        .get("hostname")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("${"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if default_host.trim().is_empty() {
+                "127.0.0.1".to_owned()
+            } else {
+                default_host.trim().to_owned()
+            }
+        });
+    let port = args
+        .get("port")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
+        .filter(|&p| p > 0 && p <= 65535)
+        .map(|p| p as u16)
+        .unwrap_or(default_port);
+    (host, port)
+}
+
+/// True when `raw` is a Windows UNC / device path, a POSIX `//host/share` network path, or
+/// contains a NUL byte or a `..` component. `Path::is_absolute()` is not enough: on Unix
+/// `\\server\share` is a plain relative component, so the raw string is inspected first.
+fn is_unsafe_or_network_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains('\0') {
+        return true;
+    }
+    // Windows UNC / device paths (`\\server\share`, `\\?\C:\x`, `\\.\pipe\...`) and POSIX
+    // network paths (`//server/share`). Checked on the raw text because on Unix a
+    // `\\server\share` string is a single ordinary relative path component.
+    if raw.starts_with("\\\\") || raw.starts_with("//") || raw.starts_with("\\/") {
+        return true;
+    }
+    let normalized = raw.replace('\\', "/");
+    if normalized.starts_with("//") {
+        return true;
+    }
+    // Windows drive-relative paths (`C:foo`, `C:`) are never local absolute files.
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (normalized.len() == 2 || bytes[2] != b'/')
+    {
+        return true;
+    }
+    for part in normalized.split('/') {
+        if part == ".." {
+            return true;
+        }
+    }
+    Path::new(raw)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+}
+
+/// Validates a source path reported by the Unreal AngelScript debug server (or the Unreal
+/// Editor diagnostics stream) before it is handed to Winc to open.
+///
+/// Returns the canonical, existing local regular file path as a string only when:
+/// - `raw` is not a Windows UNC / device path (`\\server\share`, `\\?\...`, `\\.\...`),
+///   not a `//server/share` network path, has no NUL byte and no `..` traversal component;
+/// - the path names an existing local regular file;
+/// - when `workspace_roots` is non-empty, the file is inside one of those roots.
+///
+/// Everything else returns `None`, and callers must omit `source.path` from the DAP frame so
+/// Winc never opens an arbitrary file or triggers a Windows UNC network request.
+pub fn sanitize_debug_source_path(raw: &str, workspace_roots: &[PathBuf]) -> Option<String> {
+    if is_unsafe_or_network_path(raw) {
+        return None;
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() && workspace_roots.is_empty() {
+        return None;
+    }
+    // Resolve relative paths against the first workspace root, never against the process CWD.
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace_roots[0].join(path)
+    };
+    // Follow symlinks, then require a regular file on disk.
+    let canonical = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical.is_file() {
+        return None;
+    }
+    if !workspace_roots.is_empty() {
+        let inside = workspace_roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|canon_root| canonical.starts_with(&canon_root))
+                .unwrap_or(false)
+        });
+        if !inside {
+            return None;
+        }
+    }
+    Some(canonical.to_string_lossy().into_owned())
+}
+
+/// Collects the workspace roots known to the session from the DAP `launch` / `attach`
+/// arguments (`workspaceFolder`, `workspaceFolders`, `rootPath`, `cwd` and the directory of
+/// `program`), falling back to the process working directory.
+fn workspace_roots_from_launch(args: &Value) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push = |p: &str| {
+        let trimmed = p.trim();
+        if trimmed.is_empty() || is_unsafe_or_network_path(trimmed) {
+            return;
+        }
+        let path = PathBuf::from(trimmed);
+        if !path.is_absolute() {
+            return;
+        }
+        let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+        if !roots.contains(&canonical) {
+            roots.push(canonical);
+        }
+    };
+    if let Some(s) = args.get("workspaceFolder").and_then(Value::as_str) {
+        push(s);
+    }
+    if let Some(list) = args.get("workspaceFolders").and_then(Value::as_array) {
+        for item in list {
+            if let Some(s) = item.as_str() {
+                push(s);
+            } else if let Some(s) = item.get("path").and_then(Value::as_str) {
+                push(s);
+            }
+        }
+    }
+    if let Some(s) = args.get("rootPath").and_then(Value::as_str) {
+        push(s);
+    }
+    if let Some(s) = args.get("cwd").and_then(Value::as_str) {
+        push(s);
+    }
+    if let Some(program) = args.get("program").and_then(Value::as_str)
+        && !is_unsafe_or_network_path(program)
+        && let Some(parent) = Path::new(program).parent()
+        && let Some(parent_str) = parent.to_str()
+    {
+        push(parent_str);
+    }
+    if roots.is_empty()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        let canonical = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+        roots.push(canonical);
+    }
+    roots
+}
+
+fn run_dap_io<R: io::BufRead>(
+    reader: &mut R,
+    out: Arc<DapOut>,
+    default_host: String,
+    default_port: u16,
+) -> io::Result<()> {
     let mut tcp_tx: Option<Arc<Mutex<TcpStream>>> = None;
     let pending = Arc::new(Mutex::new(PendingChannels::default()));
     let mut next_bp_id: i32 = 1;
     let mut next_var_ref: i64 = 100;
     let mut var_handles: HashMap<i64, String> = HashMap::new();
+    let mut workspace_roots: Vec<PathBuf> = Vec::new();
 
     while let Some(req) = read_frame(reader)? {
         if req.get("type").and_then(Value::as_str) != Some("request") {
@@ -133,18 +311,17 @@ fn run_dap_io<R: io::BufRead>(reader: &mut R, out: Arc<DapOut>) -> io::Result<()
                 out.send_event("initialized", json!({}));
             }
             "launch" | "attach" => {
-                let host = args
-                    .get("hostname")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("127.0.0.1");
-                let port = args
-                    .get("port")
-                    .and_then(Value::as_u64)
-                    .filter(|&p| p > 0 && p <= 65535)
-                    .unwrap_or(27099) as u16;
+                let (host, port) = resolve_debug_target(&args, &default_host, default_port);
+                workspace_roots = workspace_roots_from_launch(&args);
                 let addr = format!("{host}:{port}");
-                match TcpStream::connect(&addr) {
+                // A launch without `port`/`hostname` is expected to use the CLI default, which
+                // may be an unreachable remote host: keep the timeout short.
+                let connect_addr = addr.parse::<std::net::SocketAddr>().ok();
+                let connected = match connect_addr {
+                    Some(sock) => TcpStream::connect_timeout(&sock, Duration::from_secs(3)),
+                    None => TcpStream::connect(&addr),
+                };
+                match connected {
                     Ok(stream) => {
                         let reader_stream = stream.try_clone()?;
                         let shared_stream = Arc::new(Mutex::new(stream));
@@ -228,10 +405,19 @@ fn run_dap_io<R: io::BufRead>(reader: &mut R, out: Arc<DapOut>) -> io::Result<()
                             .file_name()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| f.source_path.clone());
+                        // Stack frame paths come from the debug server: only pass a `path`
+                        // to Winc when it is a local file inside the workspace. Network
+                        // (UNC), traversal and out-of-workspace paths keep only the name.
+                        let mut source = json!({ "name": fname });
+                        if let Some(safe) =
+                            sanitize_debug_source_path(&f.source_path, &workspace_roots)
+                        {
+                            source["path"] = Value::String(safe);
+                        }
                         json!({
                             "id": idx,
                             "name": f.name,
-                            "source": { "name": fname, "path": f.source_path },
+                            "source": source,
                             "line": f.line.max(1),
                             "column": 1
                         })
@@ -504,4 +690,129 @@ fn infer_module_name(path: &str) -> String {
             .unwrap_or(&norm)
     };
     rel.trim_end_matches(".as").replace('/', ".")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_ws(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "winc_as_dap_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Script")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolve_debug_target_prefers_request_then_cli_defaults() {
+        // Missing / templated values fall back to the CLI defaults.
+        let empty = json!({});
+        assert_eq!(
+            resolve_debug_target(&empty, "10.1.2.3", 1234),
+            ("10.1.2.3".to_owned(), 1234)
+        );
+        let template =
+            json!({"hostname": "${setting:unrealHost}", "port": "${setting:unrealPort}"});
+        assert_eq!(
+            resolve_debug_target(&template, "10.1.2.3", 1234),
+            ("10.1.2.3".to_owned(), 1234)
+        );
+        let blank = json!({"hostname": "  ", "port": 0});
+        assert_eq!(
+            resolve_debug_target(&blank, "10.1.2.3", 1234),
+            ("10.1.2.3".to_owned(), 1234)
+        );
+        let out_of_range = json!({"port": 70000});
+        assert_eq!(
+            resolve_debug_target(&out_of_range, "10.1.2.3", 1234),
+            ("10.1.2.3".to_owned(), 1234)
+        );
+        // Explicit request values win.
+        let explicit = json!({"hostname": "192.168.1.10", "port": 27099});
+        assert_eq!(
+            resolve_debug_target(&explicit, "10.1.2.3", 1234),
+            ("192.168.1.10".to_owned(), 27099)
+        );
+    }
+
+    #[test]
+    fn sanitize_debug_source_path_rejects_network_and_traversal() {
+        let ws = temp_ws("sanitize_ws");
+        let outside = temp_ws("sanitize_outside");
+        let inside_file = ws.join("Script/Hero.as");
+        std::fs::write(&inside_file, "class AHero {}\n").unwrap();
+        let outside_file = outside.join("Secret.as");
+        std::fs::write(&outside_file, "class ASecret {}\n").unwrap();
+        let roots = vec![ws.clone()];
+
+        for raw in [
+            r"\\192.168.1.10\share\Hero.as",
+            "//evil/share/Hero.as",
+            r"\\?\UNC\host\share\a.as",
+            r"\\?\C:\Windows\win.ini",
+            r"\\.\pipe\x.as",
+            "../../etc/passwd",
+            "/Script/../etc/passwd",
+            "C:relative\\Hero.as",
+            "/Script/Hero.as\0.as",
+            "",
+        ] {
+            assert!(
+                sanitize_debug_source_path(raw, &roots).is_none(),
+                "must reject {raw:?}"
+            );
+        }
+        // Existing local file outside the workspace is rejected when roots are configured.
+        assert!(
+            sanitize_debug_source_path(outside_file.to_str().unwrap(), &roots).is_none(),
+            "outside workspace must be rejected"
+        );
+        // A workspace file that does not exist is rejected too.
+        assert!(
+            sanitize_debug_source_path(ws.join("Script/Missing.as").to_str().unwrap(), &roots)
+                .is_none()
+        );
+        // A directory is not a regular file.
+        assert!(sanitize_debug_source_path(ws.join("Script").to_str().unwrap(), &roots).is_none());
+
+        // A path inside the workspace is accepted and canonicalized.
+        let accepted =
+            sanitize_debug_source_path(inside_file.to_str().unwrap(), &roots).expect("inside");
+        assert_eq!(
+            std::fs::canonicalize(&accepted).unwrap(),
+            std::fs::canonicalize(&inside_file).unwrap()
+        );
+        // Without configured roots only existing absolute local files pass.
+        assert!(sanitize_debug_source_path(inside_file.to_str().unwrap(), &[]).is_some());
+        assert!(sanitize_debug_source_path("Script/Hero.as", &[]).is_none());
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn workspace_roots_from_launch_reads_all_transport_fields() {
+        let ws = temp_ws("roots_ws");
+        let ws_str = ws.to_str().unwrap().to_owned();
+        let args = json!({
+            "workspaceFolder": ws_str,
+            "workspaceFolders": [{"path": ws_str}],
+            "rootPath": ws_str,
+            "cwd": ws_str,
+        });
+        let roots = workspace_roots_from_launch(&args);
+        assert_eq!(roots.len(), 1);
+        assert_eq!(
+            roots[0],
+            std::fs::canonicalize(&ws).unwrap_or_else(|_| ws.clone())
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 }
